@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import pg from 'pg';
-import type { Abi, Hex } from 'viem';
+import { decodeEventLog, parseAbi, type Abi, type Address, type Hex } from 'viem';
 import type { HDAccount } from 'viem/accounts';
 import { closeEach } from './close';
 import type { Counted } from './proxy';
-import type { HookControl } from './courier';
+import { get, type HookControl } from './courier';
 import { orderOn, postOrder, type Order } from './orders';
 import { startStack, type Stack } from './stack';
 
@@ -86,6 +86,8 @@ export interface Step {
   to: { number: bigint; time: bigint };
   requests: Record<string, number>;
   recordsUnchanged: boolean;
+  /** The statements the courier sent its database meanwhile, through the relay it is given: every command, BEGIN and COMMIT included. */
+  commands: number;
 }
 
 async function head(stack: Stack): Promise<{ number: bigint; time: bigint }> {
@@ -96,7 +98,8 @@ async function head(stack: Stack): Promise<{ number: bigint; time: bigint }> {
 /**
  * One step of a quiet spell: `blocks` empty blocks, two seconds apart on the chain's clock, mined in requests of 1,800
  * at most so that no one request outlasts the client's wait. Nothing is posted. What the courier asked of the chain
- * meanwhile, through the proxy, and whether its records changed, are read and returned; the caller holds them to none.
+ * meanwhile, through the proxy, the statements it sent its database, through the relay, and whether its records
+ * changed, are read and returned; the caller holds them to none.
  */
 export async function quietStep(stack: Stack, pool: pg.Pool, blocks: number): Promise<Step> {
   await stack.rig.rpc('evm_setAutomine', [false]);
@@ -104,6 +107,7 @@ export async function quietStep(stack: Stack, pool: pg.Pool, blocks: number): Pr
   const from = await head(stack);
   const before = await records(pool);
   const counted = stack.proxy.counted.length;
+  const commands = stack.dbRelay.commands();
   const t0 = Date.now();
   for (let left = blocks; left > 0; ) {
     const n = Math.min(1_800, left);
@@ -113,12 +117,13 @@ export async function quietStep(stack: Stack, pool: pg.Pool, blocks: number): Pr
   const ms = Date.now() - t0;
   const to = await head(stack);
   const requests = byMethod(stack.proxy.counted.slice(counted));
+  const sent = stack.dbRelay.commands() - commands;
   const after = await records(pool);
   assert.equal(to.number - from.number, BigInt(blocks), 'the step mined its blocks');
   // The chain stamps each block two seconds after the one before it, or later where the mining itself took longer than
   // that in real time: the chain's clock never falls behind its own wall clock.
   assert.ok(to.time - from.time >= 2n * BigInt(blocks), `at least two seconds apart on the chain clock: ${to.time - from.time} s over ${blocks} blocks`);
-  return { blocks, ms, from, to, requests, recordsUnchanged: before === after };
+  return { blocks, ms, from, to, requests, recordsUnchanged: before === after, commands: sent };
 }
 
 /** The chain mining at once, for a case's set-up: each transaction in a block of its own, the clock still. */
@@ -221,8 +226,12 @@ export interface Sent {
   cross: CrossTimes;
   /** Each request the courier made from the bet's post to its outcome, in order. */
   requests: Counted[];
-  /** Wall time from the moment before the post to the bet's hand-off, its receipt first seen, and its outcome, in ms. */
-  wall: { toHandOff: number; toReceiptSeen: number; toOutcome: number };
+  /**
+   * Wall time from the moment before the post, in ms: to the node's answer to the hand-off, as the records hold its
+   * time (`answered_at`); to the courier's first sight of the Cross's receipt, which is not the fill block's own time
+   * (that is `chain.fillBlock`, on the chain's clock); and to the outcome's write.
+   */
+  wall: { toAnswer: number; toReceiptSeen: number; toOutcome: number };
   chain: { postedAt: { number: bigint; time: bigint }; fillBlock: { number: bigint; time: bigint }; expiry: bigint };
   coins: { bettor: bigint; maker: bigint; positions: bigint; keyPol: bigint };
   signed: number;
@@ -272,7 +281,7 @@ export async function oneCent(stack: Stack, pool: pg.Pool, B: HDAccount, gameId:
     bet,
     cross,
     requests,
-    wall: { toHandOff: ms(cross.answered_at), toReceiptSeen: ms(cross.receipt_seen_at), toOutcome: ms(cross.outcome_at) },
+    wall: { toAnswer: ms(cross.answered_at), toReceiptSeen: ms(cross.receipt_seen_at), toOutcome: ms(cross.outcome_at) },
     chain: { postedAt: at, fillBlock: fill === null ? { number: -1n, time: -1n } : { number: BigInt(fill.number), time: BigInt(fill.timestamp) }, expiry: until },
     coins: {
       bettor: (await balance(stack, B.address)) - before.bettor,
@@ -339,7 +348,7 @@ export async function earlierOf(stack: Stack, pool: pg.Pool, bet: string): Promi
  * a new game, a maker and a bettor funded, the clock set so that its block of 19:11:50 opens a block every two
  * seconds, the maker's quote posted, and the bet posted once the latest block carries 19:12:00.
  */
-export async function at1912(stack: Stack, pool: pg.Pool, first: number): Promise<{ sent: Sent; target: bigint; makerDelta: bigint; ancestry: Ancestry }> {
+export async function at1912(stack: Stack, pool: pg.Pool, first: number): Promise<{ sent: Sent; target: bigint; makerDelta: bigint; ancestry: Ancestry; people: { M: Address; B: Address } }> {
   await instant(stack);
   const game = await stack.rig.createGame();
   const { M, B } = await funded(stack, first);
@@ -351,7 +360,7 @@ export async function at1912(stack: Stack, pool: pg.Pool, first: number): Promis
   await quote(stack, M, game);
   await until(stack, chainTime, (t) => t >= target, 30_000, 'the chain at 19:12:00');
   const sent = await oneCent(stack, pool, B, game, target + 30n);
-  return { sent, target, makerDelta: (await balance(stack, M.address)) - makerBefore, ancestry: ancestryOf(sent) };
+  return { sent, target, makerDelta: (await balance(stack, M.address)) - makerBefore, ancestry: ancestryOf(sent), people: { M: M.address, B: B.address } };
 }
 
 /**
@@ -375,6 +384,71 @@ export function heldAfterQuiet(r: { sent: Sent; target: bigint; makerDelta: bigi
   assert.ok(ancestry.byHash.every((h) => h === newReceipt), `by hash, only the new receipt's own block: ${JSON.stringify(ancestry.byHash)}`);
 }
 
+const EVENTS = parseAbi([
+  'event OrderMatched(bytes32 indexed orderHash, address indexed maker, address indexed taker, uint256 gameId, uint256 marketId, address scorer, int32 lineTicks, uint8 makerPositionType, uint16 oddsTick, uint256 makerRisk, uint256 takerRisk, uint256 orderRiskAmount, uint256 nonce, uint256 expiry, uint256 orderMinFill)',
+  'event HeldChanged(uint256 indexed marketId, address indexed account, uint256 pulled, uint256 paidBack, uint256 held)',
+]);
+
+/**
+ * The bet after a quiet spell held to the chain's own record and to the record the courier serves: the served record of
+ * the confirmed bet, read by the bettor's own request; every leg the records hold, against the receipt's OrderMatched
+ * events by log index; every pull the records hold, against the positions contract's HeldChanged events; each side's
+ * position and held amount, against the positions contract's state; the bet's total filled, against its legs; and no
+ * fee: what the bettor and the maker paid is what the positions contract holds.
+ */
+export async function reconciled(stack: Stack, pool: pg.Pool, r: { sent: Sent; makerDelta: bigint; people: { M: Address; B: Address } }): Promise<void> {
+  const s = r.sent;
+  const tx = s.cross.tx_hash as Hex;
+  const receipt = (await stack.rig.rpc('eth_getTransactionReceipt', [tx])) as { blockNumber: Hex; logs: Array<{ address: string; topics: Hex[]; data: Hex; logIndex: Hex }> };
+  const matched: Array<{ orderHash: string; makerRisk: bigint; takerRisk: bigint }> = [];
+  const pulls = new Map<string, bigint>();
+  const heldAfter = new Map<string, bigint>();
+  let marketId: bigint | null = null;
+  for (const log of [...receipt.logs].sort((a, b) => Number(BigInt(a.logIndex) - BigInt(b.logIndex)))) {
+    const at = log.address.toLowerCase();
+    let e;
+    try {
+      e = decodeEventLog({ abi: EVENTS, data: log.data, topics: log.topics as [Hex, ...Hex[]] });
+    } catch {
+      continue; // another event
+    }
+    if (e.eventName === 'OrderMatched' && at === stack.rig.addresses.matching.toLowerCase()) {
+      matched.push({ orderHash: e.args.orderHash.toLowerCase(), makerRisk: e.args.makerRisk, takerRisk: e.args.takerRisk });
+      marketId = e.args.marketId;
+    }
+    if (e.eventName === 'HeldChanged' && at === stack.rig.addresses.positions.toLowerCase()) {
+      const who = e.args.account.toLowerCase();
+      pulls.set(who, (pulls.get(who) ?? 0n) + e.args.pulled);
+      heldAfter.set(who, e.args.held);
+    }
+  }
+  assert.ok(marketId !== null && matched.length > 0, "the receipt's own legs");
+  const legs = await pool.query<{ order_hash: string; recorded_maker_risk: string; recorded_taker_risk: string }>(
+    'SELECT order_hash, recorded_maker_risk::text AS recorded_maker_risk, recorded_taker_risk::text AS recorded_taker_risk FROM legs WHERE bet_hash = $1 ORDER BY position',
+    [s.bet],
+  );
+  assert.deepEqual(legs.rows.map((l) => ({ orderHash: l.order_hash.toLowerCase(), makerRisk: BigInt(l.recorded_maker_risk), takerRisk: BigInt(l.recorded_taker_risk) })), matched, "every leg the records hold is the receipt's own, by log index");
+  const recorded = (await pool.query<{ recorded: { pulls?: Record<string, string>; betFilled?: string } | null }>('SELECT recorded FROM crosses WHERE bet_hash = $1', [s.bet])).rows[0]?.recorded ?? {};
+  assert.deepEqual(Object.fromEntries(Object.entries(recorded.pulls ?? {}).map(([a, v]) => [a.toLowerCase(), BigInt(v)])), Object.fromEntries(pulls), "every pull the records hold is the positions contract's own");
+  const taker = matched.reduce((n, l) => n + l.takerRisk, 0n);
+  const maker = matched.reduce((n, l) => n + l.makerRisk, 0n);
+  assert.equal(recorded.betFilled, taker.toString(), "the bet's total filled at F is its legs' taker risk");
+  const positionsAbi = stack.rig.abis.OspexPositions as Abi;
+  const sides: Array<[Address, number, bigint, bigint]> = [[r.people.B, 1, taker, maker], [r.people.M, 0, maker, taker]];
+  for (const [who, side, risk, profit] of sides) {
+    const p: { risk: bigint; profit: bigint } = await stack.rig.read<{ risk: bigint; profit: bigint }>(stack.rig.addresses.positions, positionsAbi, 'getPosition', [marketId, who, side]);
+    assert.deepEqual({ risk: p.risk, profit: p.profit }, { risk, profit }, `the position of ${who} on the positions contract`);
+    const held: bigint = await stack.rig.read<bigint>(stack.rig.addresses.positions, positionsAbi, 's_held', [marketId, who]);
+    assert.equal(held, heldAfter.get(who.toLowerCase()) ?? 0n, `the held amount of ${who}, as the last HeldChanged left it`);
+  }
+  assert.equal(s.coins.bettor + r.makerDelta + s.coins.positions, 0n, 'no fee: what the bettor and the maker paid is what the positions contract holds');
+  const served = await get(stack.courier.url, `/v1/orders/${s.bet}`);
+  assert.equal(served.status, 200, JSON.stringify(served.body));
+  assert.equal(served.body.state, 'confirmed', 'the served record: confirmed');
+  const message = String((served.body.cross as { message?: string } | undefined)?.message);
+  assert.ok(message.startsWith(`Transaction ${tx} is in final block ${BigInt(receipt.blockNumber)}.`), `the served record names the transaction and its block: ${message}`);
+}
+
 /** The record of a bet's path, for the run's log: its times by the records and the chain, its reads, and its costs. */
 export function said(what: string, r: { sent: Sent; target: bigint; ancestry: Ancestry }, extra: Record<string, unknown> = {}): string {
   const s = r.sent;
@@ -395,7 +469,7 @@ export function said(what: string, r: { sent: Sent; target: bigint; ancestry: An
 /**
  * A file's cases for one long quiet spell (tests/quiet-41000.test.ts, tests/quiet-day.test.ts): a real earlier Cross;
  * then the spell, `total` empty blocks, mined in steps of `step` blocks, each a case of its own, in each of which the
- * courier asks the chain nothing and writes nothing; then the bet at 7:12:00 PM. The chain keeps the state at only its
+ * courier asks the chain nothing and sends its database no statement; then the bet at 7:12:00 PM. The chain keeps the state at only its
  * latest 1,024 blocks, so that it can grow by a day of blocks as fast as it can; its blocks and receipts are all kept
  * (tests/support/rig.ts). Even so a file of these takes seven minutes or more, mining alone, so the two run in a
  * script of their own, one at a time, apart from the suite's whole runs (package.json, test:quiet).
@@ -428,22 +502,23 @@ export function quietSpellCases(prefix: string, what: string, total: number, ste
   const n = Math.ceil(total / step);
   for (let i = 0; i < n; i++) {
     const blocks = Math.min(step, total - i * step);
-    test(`${what}, its quiet spell, step ${i + 1} of ${n}: ${blocks.toLocaleString('en-US')} empty blocks with no bet and nothing of the courier's to do; the courier asks the chain nothing and writes nothing`, async () => {
+    test(`${what}, its quiet spell, step ${i + 1} of ${n}: ${blocks.toLocaleString('en-US')} empty blocks with no bet and nothing of the courier's to do; the courier asks the chain nothing and sends its database no statement`, async () => {
       assert.ok(earlier !== null, 'the earlier Cross');
       const s = await quietStep(stack, pool, blocks);
       steps.push(s);
-      assert.deepEqual({ requests: s.requests, recordsUnchanged: s.recordsUnchanged }, { requests: {}, recordsUnchanged: true }, 'nothing asked of the chain, nothing written');
+      assert.deepEqual({ requests: s.requests, commands: s.commands, recordsUnchanged: s.recordsUnchanged }, { requests: {}, commands: 0, recordsUnchanged: true }, 'nothing asked of the chain, no statement sent to the database');
       console.log(`# ${what}, step ${i + 1} of ${n}, measured: ${JSON.stringify({ blocks, minedMs: s.ms, from: String(s.from.number), to: String(s.to.number), chainSeconds: String(s.to.time - s.from.time) })}`);
     });
   }
 
-  test(`${what}, then the bet: one cent at 7:12:00 PM on the chain's clock, good until 7:12:30, handed off and filled before 7:12:30 with one signature and one hand-off, the coins to the unit; its send checks read the earlier anchor's and the earlier receipt's headers by number, once each, and the final block's own height once more, and no header by hash but the new receipt's own`, async () => {
+  test(`${what}, then the bet: one cent at 7:12:00 PM on the chain's clock (posted at its block of 7:12:00, or the next, of 7:12:02), good until 7:12:30, handed off and filled before 7:12:30 with one signature and one hand-off, the coins to the unit; its send checks read the earlier anchor's and the earlier receipt's headers by number, once each, and the final block's own height once more, and no header by hash but the new receipt's own`, async () => {
     assert.ok(earlier !== null, 'the earlier Cross');
     const mined = steps.reduce((sum, s) => sum + s.blocks, 0);
     assert.equal(mined, total, `the whole spell mined: ${mined} of ${total} blocks`);
     const r = await at1912(stack, pool, 42);
     assert.ok(BigInt(r.sent.cross.proofF as string) - earlier.receipt.number >= BigInt(total), "the earlier receipt the spell's blocks below the final block of the check");
     heldAfterQuiet(r, earlier);
+    await reconciled(stack, pool, r);
     console.log(`# ${what}, the spell measured: ${JSON.stringify({ blocks: mined, minedMs: steps.reduce((sum, s) => sum + s.ms, 0), chainSeconds: String(steps.reduce((sum, s) => sum + (s.to.time - s.from.time), 0n)) })}`);
     console.log(said(`${what}, the first bet after it`, r, { earlier: { anchor: String(earlier.anchor.number), receipt: String(earlier.receipt.number) } }));
   });

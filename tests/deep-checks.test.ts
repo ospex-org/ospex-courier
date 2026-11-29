@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import pg from 'pg';
-import type { Hex } from 'viem';
+import { encodeFunctionData, type Abi, type Hex } from 'viem';
+import type { HDAccount } from 'viem/accounts';
 import type { HookControl } from './support/courier';
 import { closeEach } from './support/close';
 import { orderOn, postOrder, type Order } from './support/orders';
@@ -120,7 +121,7 @@ test("the nonce proof's last check of F fails: after its deep reads, F's own hei
   assert.equal(String(after.anchor?.number), c.proofF, "the watermark raised once, at the accepted proof's final block");
 });
 
-test("a ran Cross's last check of F fails: its receipt more than 256 blocks below F, its look's reads made and its trace and block time read, F's own height answers another block when it is read again; nothing final is written, and at the next look the Cross is confirmed, one hand-off", async () => {
+test("a ran Cross's last check of F fails: its receipt more than 256 blocks below F, its look's reads made and its block's time read (a Cross that ran has no trace to read: the reverted case below reads one), F's own height answers another block when it is read again; nothing final is written, and at the next look the Cross is confirmed, one hand-off", async () => {
   const { game, B } = await market();
   // F held at the head while the Cross is sent and mined, then 300 blocks, then F one behind the head again.
   stack.proxy.finalFollows(null);
@@ -268,4 +269,75 @@ test("a deep header the node refuses on both of the reader's attempts, with word
   const { game, B } = await market();
   const sent = await oneCent(stack, pool, B, game);
   assert.equal(sent.cross.state, 'confirmed', JSON.stringify(sent.cross));
+});
+
+/** A transaction of `who`, signed here and sent to the chain's pool at this tip, not waited for. */
+async function sendFrom(who: HDAccount, to: Hex, data: Hex, tip: bigint): Promise<Hex> {
+  const nonce = Number(BigInt((await stack.rig.rpc('eth_getTransactionCount', [who.address, 'pending'])) as string));
+  const block = (await stack.rig.rpc('eth_getBlockByNumber', ['latest', false])) as { baseFeePerGas: Hex };
+  const raw = await who.signTransaction({ type: 'eip1559', chainId: 31337, to, data, value: 0n, nonce, gas: 200_000n, maxFeePerGas: BigInt(block.baseFeePerGas) * 3n + tip, maxPriorityFeePerGas: tip });
+  return (await stack.rig.rpc('eth_sendRawTransaction', [raw])) as Hex;
+}
+
+test("a reverted Cross's last check of F fails after its trace: B's allowance to the positions contract set to zero at a higher tip, in the Cross's block and before it, with the final block held below; then 300 blocks; at the look its receipt's header, more than 256 blocks below F, is read by number, its trace and its block's time are read, and only then F's own height, read again, answers another block: nothing final is written from that look; at the next look the Cross is reverted, TakerPullRefused from its trace, one hand-off", async () => {
+  const { game, B } = await market();
+  stack.proxy.finalFollows(null);
+  stack.proxy.setFinal(await headNow());
+  await hooks().arm('after-gate', 1);
+  await hooks().arm('after-hand-off', 1);
+  const T = await stack.rig.time();
+  const b: Order = { ...orderOn(stack.rig, B, { expiry: T + 30n, oddsTick: 196, riskAmount: 10_000n, gameId: game }), positionType: 1 };
+  const posted = await postOrder(stack.courier.url, stack.rig, B, 'take', b, { 'x-forwarded-for': '198.18.246.6' });
+  assert.equal(posted.status, 202, JSON.stringify(posted.body));
+  const bet = String(posted.body.orderHash).toLowerCase();
+  const gate = await hooks().reached('after-gate');
+  await stack.rig.rpc('evm_setIntervalMining', [0]);
+  await hooks().go(gate);
+  const handed = await hooks().reached('after-hand-off');
+  try {
+    await sendFrom(B, stack.rig.addresses.coin, encodeFunctionData({ abi: stack.rig.abis.TestCoin as Abi, functionName: 'approve', args: [stack.rig.addresses.positions, 0n] }), 50_000_000_000n);
+    await stack.rig.rpc('anvil_mine', ['0x1']);
+  } finally {
+    await stack.rig.rpc('evm_setIntervalMining', [2]);
+    await hooks().go(handed);
+  }
+  await until(stack, () => crossOf(pool, bet), (c) => c?.state === 'pending', 60_000, 'pending above the held final block');
+  const receipt = BigInt(((await crossOf(pool, bet))?.receipt_block_number ?? '0') as string);
+  await stack.rig.rpc('anvil_mine', ['0x12c']);
+  const head = await headNow();
+  const from = stack.proxy.counted.length;
+  const rule = changeTheLastCheck(head);
+  let held: { arrived: Promise<void>; release(): void } | null = null;
+  try {
+    stack.proxy.setFinal(null);
+    stack.proxy.finalFollows(1n);
+    await until(stack, async () => rule.changed.length, (n) => n === 1, 60_000, "F's own height answered another block");
+    // The next look's final block held as it arrives, waited for 60 seconds at most: the look whose check failed has
+    // ended by then. A look that wrote the Cross final asks for no next one, and is caught by the line after the wait.
+    held = stack.proxy.hold('eth_getBlockByNumber', (p) => p[0] === 'finalized');
+    let bound: ReturnType<typeof setTimeout> | undefined;
+    const arrived = await Promise.race([held.arrived.then(() => true), new Promise<boolean>((r) => (bound = setTimeout(() => r(false), 60_000)))]);
+    clearTimeout(bound);
+    const c = await crossOf(pool, bet);
+    assert.ok(!['confirmed', 'reverted'].includes(String(c?.state)), `nothing final from the look whose check failed: ${JSON.stringify(c)}`);
+    assert.ok(arrived, 'the next look asked for its final block within 60 seconds');
+    assert.ok(stack.courier.lines.some((l) => /is set aside before anything it found is written \(the final block's own height, read again, holds another block\)/.test(l)), stack.courier.lines.slice(-6).join(' | '));
+    // The look's order of reads: the receipt's header by number, the trace, the receipt's block by hash for its time,
+    // and then the last check of F.
+    const seen = stack.proxy.counted.slice(from);
+    const headerAt = seen.findIndex((x) => numbered(x) === receipt);
+    const traceAt = seen.findIndex((x, i) => i > headerAt && x.method === 'debug_traceTransaction');
+    const timeAt = seen.findIndex((x, i) => i > headerAt && x.method === 'eth_getBlockByHash');
+    const checkAt = seen.findIndex((x, i) => i > headerAt && numbered(x) === rule.changed[0]);
+    assert.ok(headerAt >= 0, "the receipt's header read by number");
+    assert.ok(traceAt > headerAt && timeAt > headerAt && checkAt > traceAt && checkAt > timeAt, `the last check after the trace and the block's time: ${JSON.stringify(seen.map((x) => `${x.method} ${String(x.params?.[0]).slice(0, 12)}`))}`);
+  } finally {
+    held?.release();
+    stack.proxy.rule('eth_getBlockByNumber', null);
+    stack.proxy.setFinal(null);
+    stack.proxy.finalFollows(1n);
+  }
+  await finalOf(stack, pool, bet);
+  const end = (await pool.query<{ state: string; revert_reason: string | null; revert_evidence: string | null; hand_offs: number }>('SELECT state, revert_reason, revert_evidence, hand_offs FROM crosses WHERE bet_hash = $1', [bet])).rows[0];
+  assert.deepEqual([end?.state, end?.revert_reason, end?.revert_evidence, end?.hand_offs], ['reverted', 'TakerPullRefused', 'trace', 1], JSON.stringify(end));
 });

@@ -20,7 +20,7 @@ export interface Counted {
   /** The answer's bytes once answered; 0 while the request is still being answered. */
   answerBytes: number;
   /** How the proxy dealt with it: `arrived` until it has been answered. */
-  how: 'arrived' | 'passed' | 'refused' | 'answered' | 'held' | 'dropped' | 'withheld' | 'passedThenRefused';
+  how: 'arrived' | 'passed' | 'refused' | 'answered' | 'held' | 'dropped' | 'withheld' | 'passedThenRefused' | 'stalledBody';
   /** A raw transaction's own bytes, as the request carried them, so that one transaction's requests are counted by its bytes. */
   sent?: string;
   /** Any other request's params, as it carried them: the block a count or a block's read names, among them. */
@@ -56,6 +56,13 @@ export type Rule =
    * under the rule then in force.
    */
   | { kind: 'hold'; released: Promise<void>; arrived: () => void; when?: (params: unknown[]) => boolean }
+  /**
+   * Pass the request on, and send the chain's answer's status, its headers and the first half of its body, then hold
+   * the rest until released, where `when` picks the request by its params (every request of the method without it):
+   * an answer whose body stops partway. Released, the connection is closed, the rest never sent. `arrived` is told of
+   * the first one stalled.
+   */
+  | { kind: 'stallBody'; released: Promise<void>; arrived: () => void; when?: (params: unknown[]) => boolean }
   /** Answer nothing: the connection is closed with no answer, as a node that dropped the request. */
   | { kind: 'drop' }
   /** The next request only: its connection closed before the request reaches the node, with no answer; the rule goes as it arrives. */
@@ -104,6 +111,12 @@ export interface ChainProxy {
    * lets none go that is held already.
    */
   hold(method: string, when?: (params: unknown[]) => boolean): { arrived: Promise<void>; release(then?: Rule | null): void };
+  /**
+   * The requests of the method that `when` picks (every one without it) are answered with the chain's answer's status,
+   * headers and the first half of its body, and the rest held until `release`, which closes their connections and lifts
+   * the rule; `arrived` resolves when the first such answer has begun.
+   */
+  stallBody(method: string, when?: (params: unknown[]) => boolean): { arrived: Promise<void>; release(): void };
   /**
    * The changes seen of a final block the test held at a height and not yet said, each said whole: a hash, in an answer
    * the proxy gave for a block at that height, other than the one the block had when it was held; or another hash at
@@ -242,7 +255,7 @@ export async function startProxy(upstreamUrl: string): Promise<ChainProxy> {
     return { text: await upstream(raw ?? JSON.stringify({ ...req, params })), standIn: false };
   }
 
-  async function answerOne(req: JsonRpcRequest, raw: string): Promise<{ text: string | null; how: Counted['how'] }> {
+  async function answerOne(req: JsonRpcRequest, raw: string): Promise<{ text: string | null; how: Counted['how']; stall?: Promise<void> }> {
     const params = req.params ?? [];
     const rule = rules.get(req.method);
     if (rule?.kind === 'drop') return { text: null, how: 'dropped' };
@@ -298,6 +311,11 @@ export async function startProxy(upstreamUrl: string): Promise<ChainProxy> {
       const answer = JSON.parse(text) as Record<string, unknown>;
       if (!('result' in answer)) return { text, how: 'passed' };
       return { text: JSON.stringify({ ...answer, result: rule.result(params, answer.result) }), how: 'answered' };
+    }
+    if (rule?.kind === 'stallBody' && (rule.when === undefined || rule.when(params))) {
+      rule.arrived();
+      const passed = await passOn(req, params, raw);
+      return { text: passed.text, how: 'stalledBody', stall: rule.released };
     }
     if (rule?.kind === 'hold' && (rule.when === undefined || rule.when(params))) {
       rule.arrived();
@@ -357,6 +375,14 @@ export async function startProxy(upstreamUrl: string): Promise<ChainProxy> {
             entry.answerBytes = Buffer.byteLength(text);
             entry.how = answers[i]?.how ?? 'passed';
           });
+          const stall = answers.find((a) => a.stall !== undefined)?.stall;
+          if (stall !== undefined) {
+            // The whole length declared, half the body sent, and the rest held: the client waits for bytes that never come.
+            res.writeHead(200, { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(text)) });
+            res.write(text.slice(0, Math.floor(text.length / 2)));
+            void stall.then(() => res.socket?.destroy());
+            return;
+          }
           res.writeHead(200, { 'content-type': 'application/json' });
           res.end(text);
         },
@@ -426,6 +452,22 @@ export async function startProxy(upstreamUrl: string): Promise<ChainProxy> {
     finalFollows(lag) {
       changed(lag === null ? 'the final block no longer follows the head' : `the final block follows the head, ${lag} below it`);
       finalLag = lag;
+    },
+    stallBody(method, when) {
+      let release = () => undefined as void;
+      let arrivedResolve = () => undefined as void;
+      const released = new Promise<void>((resolve) => (release = resolve));
+      const arrived = new Promise<void>((resolve) => (arrivedResolve = resolve));
+      changed(`${method}: the rule stallBody${when === undefined ? '' : ', of the requests it picks'}`);
+      rules.set(method, { kind: 'stallBody', released, arrived: () => arrivedResolve(), ...(when === undefined ? {} : { when }) });
+      return {
+        arrived,
+        release: () => {
+          changed(`${method}: the stalled answers closed, the rule lifted`);
+          rules.delete(method);
+          release();
+        },
+      };
     },
     hold(method, when) {
       let release = () => undefined as void;

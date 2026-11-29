@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import pg from 'pg';
 import { closeEach } from './support/close';
-import { ancestryOf, at1912, balance, clockFrom, earlierOf, filledOnce, funded, heldAfterQuiet, instant, laneOf, oneCent, quietStep, quote, said, type Earlier } from './support/quiet';
+import { ancestryOf, at1912, balance, clockFrom, earlierOf, filledOnce, funded, heldAfterQuiet, instant, laneOf, oneCent, quietStep, quote, reconciled, said, type Earlier } from './support/quiet';
 import { startStack, type Stack } from './support/stack';
 
 // The first bet after a quiet hour, on the rig, with its controls (the chain's schedule and the clock are declared in
@@ -57,14 +57,15 @@ test("a short gap: ten blocks after the last bet, its anchor and its receipt ins
   console.log(said('a bet after a short gap of ten blocks', { sent, target: sent.chain.expiry - 30n, ancestry: a }));
 });
 
-test("the first bet after a quiet hour: a real earlier Cross, then 1,800 empty blocks two seconds apart in which the courier asks the chain nothing and writes nothing; then one cent at 7:12:00 PM on the chain's clock, good until 7:12:30, handed off and filled before 7:12:30 with one signature and one hand-off, the coins to the unit; its send checks read the earlier anchor's and the earlier receipt's headers by number, once each, and the final block's own height once more, and no header by hash but the new receipt's own", async () => {
+test("the first bet after a quiet hour: a real earlier Cross, then 1,800 empty blocks two seconds apart in which the courier asks the chain nothing and sends its database no statement; then one cent at 7:12:00 PM on the chain's clock (posted at its block of 7:12:00, or the next, of 7:12:02), good until 7:12:30, handed off and filled before 7:12:30 with one signature and one hand-off, the coins to the unit; its send checks read the earlier anchor's and the earlier receipt's headers by number, once each, and the final block's own height once more, and no header by hash but the new receipt's own", async () => {
   assert.ok(earlier !== null, 'the earlier Cross, the case before');
   const step = await quietStep(stack, pool, 1_800);
-  assert.deepEqual({ requests: step.requests, recordsUnchanged: step.recordsUnchanged }, { requests: {}, recordsUnchanged: true }, 'a quiet hour: nothing asked of the chain, nothing written');
+  assert.deepEqual({ requests: step.requests, commands: step.commands, recordsUnchanged: step.recordsUnchanged }, { requests: {}, commands: 0, recordsUnchanged: true }, 'a quiet hour: nothing asked of the chain, no statement sent to the database');
   const r = await at1912(stack, pool, 44);
   assert.ok(r.sent.cross.proofF !== null && BigInt(r.sent.cross.proofF) - earlier.anchor.number > 256n, 'the anchor more than 256 blocks below the final block of the check');
   assert.ok(BigInt(r.sent.cross.proofF as string) - earlier.receipt.number > 256n, 'the earlier receipt too');
   heldAfterQuiet(r, earlier);
+  await reconciled(stack, pool, r);
   console.log(`# the quiet hour, measured: ${JSON.stringify({ blocks: step.blocks, minedMs: step.ms, from: String(step.from.number), to: String(step.to.number), chainSeconds: String(step.to.time - step.from.time) })}`);
   console.log(said('the first bet after a quiet hour', r, { earlier: { anchor: String(earlier.anchor.number), receipt: String(earlier.receipt.number) } }));
   earlier = await earlierOf(stack, pool, r.sent.bet);

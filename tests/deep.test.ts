@@ -13,8 +13,8 @@ import { walkedTo } from './support/walk';
 // The method that shows a block on the final block F's chain (courier/send/chain.ts), run through the courier's own
 // client and reader against a real chain behind the tests' proxy, with no courier running: which of its three paths
 // each distance below F takes, and what each asks the node; identity at every distance; two recorded blocks at one
-// height; a block above F; a header at another height, missing, refused, malformed, dropped or not answered in time, at
-// the read by number and at the last check of F; a decision's reads kept to that decision; and the crossed history a
+// height; a block above F; a header at another height, missing, refused, malformed, dropped, not answered in time, or
+// with its body stopped partway, at the read by number and at the last check of F; a decision's reads kept to that decision; and the crossed history a
 // provider can serve, with genuine headers of two branches of the rig's own chain, beside the earlier build's walk as
 // the control. A deep header at about 41,000 blocks is read through the whole courier in tests/quiet-41000.test.ts.
 
@@ -130,17 +130,16 @@ test("a header returned at another height than the one asked: a contradiction, t
   }
 });
 
-test('missing, refused, malformed, dropped or not answered in time, at the read by number and at the last check of F: once, the reader reads it again and the answer stands; twice, it is unavailable, never a false and never a proof', async () => {
+test('missing, refused, malformed, dropped, not answered in time, or its body stopped partway, at the read by number and at the last check of F: once, the reader reads it again and the answer stands; twice, it is unavailable, never a false and never a proof', async () => {
   const { rpc, chain } = reader(proxy, 500);
   const F = await block(BigInt((await rig.rpc('eth_blockNumber', [])) as string) - 1n);
   const b = await block(F.number - 700n);
-  type Fault = 'missing' | 'refused' | 'malformed' | 'dropped' | 'late';
-  const faults: Fault[] = ['missing', 'refused', 'malformed', 'dropped', 'late'];
+  type Fault = 'missing' | 'refused' | 'malformed' | 'dropped' | 'late' | 'stalled';
+  const faults: Fault[] = ['missing', 'refused', 'malformed', 'dropped', 'late', 'stalled'];
   for (const where of ['deep', 'last'] as const) {
     const at = where === 'deep' ? b.number : F.number;
     for (const fault of faults) {
       for (const times of [1, 2]) {
-        if (fault === 'late' && times === 1) continue; // a late answer once is the client's time-out once, as a dropped one is
         const decision = decisionAt(F);
         // At the last check, the deep read first, answered whole: the fault is at F's own height alone.
         if (where === 'last') assert.deepEqual(await onFinalChain(chain, rpc, decision, [asNamed(b)]), [true]);
@@ -155,8 +154,13 @@ test('missing, refused, malformed, dropped or not answered in time, at the read 
           // Only the reads of this height are made from here, so the drop meets them alone.
           if (times === 1) proxy.dropNext('eth_getBlockByNumber');
           else proxy.drop('eth_getBlockByNumber');
+        } else if (fault === 'late') {
+          // Held unanswered, once or on both attempts: the client's time-out before any of the answer arrives.
+          held = proxy.hold('eth_getBlockByNumber', (p) => picks(p) && hit++ < times);
         } else {
-          held = proxy.hold('eth_getBlockByNumber', picks);
+          // The answer's headers and half its body sent and the rest withheld, once or on both attempts: the client's
+          // time-out partway through the body.
+          held = proxy.stallBody('eth_getBlockByNumber', (p) => picks(p) && hit++ < times);
         }
         const from = proxy.counted.length;
         try {
@@ -167,6 +171,10 @@ test('missing, refused, malformed, dropped or not answered in time, at the read 
         } finally {
           held?.release();
           proxy.rule('eth_getBlockByNumber', null);
+          // A held request let go is answered again under the rule then in force: wait until every request at this
+          // height is answered, under none, before the next fault's rule is set.
+          const end = Date.now() + 5_000;
+          while (since(from).some((c) => numberedAt(c) === at && c.how === 'arrived') && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
         }
       }
     }
@@ -284,7 +292,7 @@ test("the crossed history that the last check does catch: the provider answers F
   }
 });
 
-test("a backend that lacks the recorded height, honest and behind: the read is missing on both attempts, so the decision is unavailable and holds; never a false, never a contradiction", async () => {
+test("a backend that lacks the recorded height, honest and behind, stood in for by no header at that one height (not a lagging backend's whole recorded history): the read is missing on both attempts, so the decision is unavailable and holds; never a false, never a contradiction", async () => {
   const x = await twoBranches();
   const height = x.s + 10n;
   const F = await block(x.s + 299n, createJsonRpc(x.rig.url));
@@ -298,7 +306,7 @@ test("a backend that lacks the recorded height, honest and behind: the read is m
   }
 });
 
-test("a provider false the same way in every answer, serving branch B whole, F among it: neither the method nor the earlier build's walk can tell, and this case claims no detection; both accept B's block", async () => {
+test("a provider false the same way in every answer, serving branch B's headers whole, F among them (headers only: no false state or receipt is served here): neither the method nor the earlier build's walk can tell, and this case claims no detection; both accept B's block", async () => {
   const x = await twoBranches();
   const height = x.s + 10n;
   const fromB = x.B.get(height) as Record<string, unknown>;

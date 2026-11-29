@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { after, before, test } from 'node:test';
 import pg from 'pg';
+import type { Abi, Hex } from 'viem';
 import type { HDAccount } from 'viem/accounts';
 import { closeEach } from './support/close';
 import type { HookControl } from './support/courier';
@@ -206,4 +207,12 @@ test("a Cross whose bet another courier filled in part before its check: its rec
   assert.ok(read.includes(BigInt(H.n)), "H's header read by number");
   assert.ok(read.includes(F), "F's own height read again");
   assert.equal(c.hand_offs, 1, 'one hand-off');
+  // The total at F, read whole: the part another courier filled at H and the receipt's own fill, to the unit, and the
+  // chain's own total for the bet.
+  const recorded = (await pool.query<{ recorded: { betFilled?: string } | null }>('SELECT recorded FROM crosses WHERE bet_hash = $1', [bet])).rows[0]?.recorded ?? {};
+  const own = BigInt((await pool.query<{ t: string }>('SELECT coalesce(sum(recorded_taker_risk), 0)::text AS t FROM legs WHERE bet_hash = $1', [bet])).rows[0]?.t ?? '0');
+  assert.ok(own > 0n, "the receipt's own fill");
+  assert.equal(recorded.betFilled, (BigInt(String(H.f)) + own).toString(), "the bet's total at F: the part filled at H and the receipt's own, to the unit");
+  const onChain = await stack.rig.read<bigint>(stack.rig.addresses.matching, stack.rig.abis.OspexMatching as Abi, 's_filledRisk', [bet as Hex]);
+  assert.equal(onChain.toString(), recorded.betFilled, "and the chain's own total for the bet");
 });
