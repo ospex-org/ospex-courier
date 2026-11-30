@@ -840,6 +840,9 @@ test('the cost, in requests to the node at the proxy, for one round by its path:
     if (ready) await hooks().arm('before-result');
     const posted = await post();
     const held = await hooks().reached('after-reservation');
+    // The round ends with the runner's own end. Armed while this round is held at its reservation, the next empty
+    // reservation is the one after this bet's carry: it is joined below, after the outcome.
+    await hooks().arm('after-empty-reservation');
     await between();
     const before = stack.proxy.count();
     const tips = stack.proxy.count('eth_maxPriorityFeePerGas');
@@ -852,6 +855,12 @@ test('the cost, in requests to the node at the proxy, for one round by its path:
       await hooks().go(result);
     }
     const record = await judged(posted.hash);
+    // The empty reservation after the outcome: its COMMIT is answered before the runner holds there. Let go, the runner
+    // checks for a wake and leaves its loop; the second message on the same channel is answered only after that, so no
+    // command of this round reaches the database once this returns.
+    const done = await hooks().reached('after-empty-reservation');
+    await hooks().go(done);
+    await hooks().disarm('after-empty-reservation');
     if (atResult === null) return { state: record.state, requests: stack.proxy.count() - before };
     // The check's own path: the round to its result, less the sender's two reads (one tip; the key's count at the
     // final block, beside the check's own count at H).
