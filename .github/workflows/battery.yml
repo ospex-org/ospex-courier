@@ -1,0 +1,113 @@
+name: Battery
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Full commit SHA to run
+        required: true
+        type: string
+
+jobs:
+  typecheck-and-test:
+    name: whole run ${{ matrix.run }} of 10
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    runs-on: ubuntu-latest
+
+    # The schema, store, rig and status tests run against a real Postgres; they create and drop their own
+    # databases on this throwaway server. The major version is the one the app's add-on will run, read at the
+    # first release; until then, the current one.
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+      FOUNDRY_DISABLE_NIGHTLY_WARNING: '1'
+
+    steps:
+      - name: Checkout, with the contracts submodule
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+          ref: ${{ inputs.ref }}
+
+      - name: Verify the checked-out commit
+        env:
+          EXPECTED_REF: ${{ inputs.ref }}
+        run: |
+          if [[ ! "$EXPECTED_REF" =~ ^[0-9a-f]{40}$ ]] || [[ "$(git rev-parse HEAD)" != "$EXPECTED_REF" ]]; then
+            printf '%s\n' 'Checkout must match the full input commit'
+            exit 1
+          fi
+
+      - name: Verify the Foundry pin
+        env:
+          EXPECTED_FOUNDRY_VERSION: v1.10.0
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          workflow = Path(".github/workflows/ci.yml").read_text()
+          pins = re.findall(
+              r"(?m)^        uses: foundry-rs/foundry-toolchain@[^\s]+\n"
+              r"        with:\n          version: ([^\s]+)[ \t]*$",
+              workflow,
+          )
+          if pins != [os.environ["EXPECTED_FOUNDRY_VERSION"]]:
+              raise SystemExit("CI must pin the same Foundry version as this workflow")
+          PY
+
+      # The contracts' own libraries: the two the rig's build needs, and not the oracle vendor's tree.
+      - name: Fetch the contracts' libraries
+        run: git -C contracts submodule update --init lib/forge-std lib/openzeppelin-contracts
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'yarn'
+
+      # forge builds the set the rig deploys; anvil is the local chain the tests run against. Pinned to the version the
+      # suite is proven on: a new release can change how the local chain behaves (whether each mined block moves its
+      # time on, for one).
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.10.0
+
+      - name: Install dependencies
+        run: yarn install --frozen-lockfile
+
+      - name: Typecheck
+        run: yarn typecheck
+
+      - name: Build the contracts at the pinned commit
+        run: yarn build:contracts
+
+      - name: Test
+        run: |
+          set -o pipefail
+          yarn test 2>&1 | tee whole-run-${{ matrix.run }}.log
+
+      - name: Upload the whole-run log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: whole-run-${{ matrix.run }}
+          path: whole-run-${{ matrix.run }}.log
