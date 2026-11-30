@@ -493,6 +493,15 @@ function loadLine(a: Load, b: Load | null): string {
 }
 
 /**
+ * How a failed start's print is read, word for word as its readers hold it: what a test-side decode attributes, and what
+ * bounds the moment a new block became latest. Printed with each failed start's evidence, after its first line.
+ */
+const READING = [
+  'Replacement attribution words: "An agreeing test-side decode attributes a courier comparison defect only for the same failing probe, with its captured header/request and failed comparator identified—not merely because `usable:false`. A differing decode shows disagreement on the courier-facing path; validate request construction/header association before exonerating the courier. Node-versus-proxy attribution stays open. Malformed replies, timeouts and missing captures stay separate/unresolved."',
+  'Clock/window words: "Proxy arrival/answer times are observation bounds, not the courier\'s clock or an exact node sample. An old-head reply may be in flight when latest changes: its answer-arrival is not a safe lower bound. Use the corresponding latest-request start conservatively, up to receipt of the new-head announcement, or a causally identified rig-mine interval; label missing bounds."',
+];
+
+/**
  * A start whose node check failed, its evidence printed whole, once: the tools and the head, the load, its verdicts,
  * every request of its start through each proxy with the check's two headers and each multicall's probes beside the
  * header named, the rig's actions and the chain's new heads on the same clock, and each life's count on its database.
@@ -501,6 +510,7 @@ async function printStartEvidence(say: (message: string) => void, s: Started): P
   s.evidencePrinted = true;
   const to = s.listeningAt ?? s.exitedAt ?? Date.now();
   say(`the courier ${s.number}'s node check failed at its start, from ${clock(s.launchedAt)} to ${clock(to)}: its evidence, as the start made it (tests/support/courier.ts)`);
+  for (const passage of READING) say(`  how it is read: ${passage}`);
   say(`  the tools: ${await toolsOnce()}; the database server ${await serverVersion(s.databaseUrl)}`);
   say(`  the load: ${loadLine(s.startLoad, s.listenLoad)}`);
   await printProcesses((m) => say(`  ${m}`), s);
