@@ -1,7 +1,7 @@
 import { createServer, request as httpRequest, type Server } from 'node:http';
 import { once } from 'node:events';
-import { keccak256 } from 'viem';
-import { answerOf, heldChecked, namedBy, openJournal, takeHeld, type JournalEntry } from './journal';
+import { keccak256, type Hex } from 'viem';
+import { answerOf, callOf, headerFor, headerOf, heldChecked, isMulticall, namedBy, openJournal, probeDiffers, probeOf, refOf, starting, takeHeld, type JournalEntry } from './journal';
 
 // A small proxy between the courier and the chain, which the tests control.
 // It counts requests and their bytes, by method, as they ARRIVE, so a request
@@ -12,7 +12,8 @@ import { answerOf, heldChecked, namedBy, openJournal, takeHeld, type JournalEntr
 // the test decides which block is final. Everything the courier asks of the
 // chain goes through it, and nothing else does: the tests speak to the chain on
 // the rig's own address. It outlives a courier's restart, so its counts are
-// across the lives of the process.
+// across the lives of the process. Each request's own arrival and answer are
+// timed, so a hand-off is tied to its transaction by its bytes and its time.
 
 export interface Counted {
   method: string;
@@ -25,6 +26,9 @@ export interface Counted {
   sent?: string;
   /** Any other request's params, as it carried them: the block a count or a block's read names, among them. */
   params?: unknown[];
+  /** When the request arrived at the proxy, and when the proxy answered it, in ms since the epoch: what one request's own time was. */
+  arrivedAt: number;
+  answeredAt?: number;
 }
 
 /** The courier's sends, which this build must never make: counted at the proxy as they arrive. */
@@ -343,29 +347,49 @@ export async function startProxy(upstreamUrl: string): Promise<ChainProxy> {
       }
       const list = Array.isArray(parsed) ? parsed : [parsed];
       // Counted now, as they arrive: what the courier asked is on record before the node has said anything.
+      const arrivedAt = Date.now();
       const arrived: Counted[] = list.map((r) => ({
         method: r.method,
         requestBytes: Buffer.byteLength(raw),
         answerBytes: 0,
         how: 'arrived' as const,
+        arrivedAt,
         ...(r.method === 'eth_sendRawTransaction' && typeof r.params?.[0] === 'string' ? { sent: r.params[0] } : {}),
         ...(r.method !== 'eth_sendRawTransaction' && Array.isArray(r.params) ? { params: r.params } : {}),
       }));
       counted.push(...arrived);
-      const logged: JournalEntry[] = list.map((r) => ({ n: ++journalled, method: r.method, named: namedBy(r.method, r.params ?? []), arrivedAt: Date.now(), answeredAt: null, how: 'arrived', answer: null }));
+      const logged: JournalEntry[] = list.map((r) => {
+        const params = r.params ?? [];
+        const rawTx = r.method === 'eth_sendRawTransaction' && typeof params[0] === 'string' && /^0x[0-9a-fA-F]*$/.test(params[0]) ? keccak256(params[0] as Hex).toLowerCase() : null;
+        return { n: ++journalled, method: r.method, named: namedBy(r.method, params), ref: refOf(r.method, params), call: callOf(r.method, params), tx: rawTx, arrivedAt, answeredAt: null, how: 'arrived', answer: null, header: null };
+      });
       journal.entries.push(...logged);
       Promise.all(list.map((r) => answerOne(r, JSON.stringify(r)))).then(
         (answers) => {
+          const answeredAt = Date.now();
           logged.forEach((entry, i) => {
-            entry.answeredAt = Date.now();
+            const text = answers[i]?.text ?? null;
+            const params = list[i]?.params ?? [];
+            entry.answeredAt = answeredAt;
             entry.how = answers[i]?.how ?? 'passed';
-            entry.answer = answerOf(entry.method, answers[i]?.text ?? null);
-            checkHeld(entry.method, list[i]?.params ?? [], answers[i]?.text ?? null);
+            entry.answer = answerOf(entry.method, text);
+            entry.header = headerOf(entry.method, text);
+            // While a courier starts, a multicall's three block probes, decoded from the answer as it is passed on, beside
+            // the header its block reference names: the start's node check's own call, as the courier read it.
+            if (starting.open > 0 && isMulticall(entry.method, params)) {
+              const ref = params[1] as { blockHash?: unknown } | undefined;
+              const header = typeof ref?.blockHash === 'string' ? headerFor(journal, ref.blockHash) : null;
+              const probe = probeOf(text);
+              entry.probe = probe;
+              entry.against = { header, differs: probeDiffers(probe, header) };
+            }
+            checkHeld(entry.method, params, text);
           });
           if (answers.some((a) => a.text === null)) {
             // Dropped: the connection is closed with no answer at all.
             arrived.forEach((entry, i) => {
               entry.how = answers[i]?.how ?? 'dropped';
+              entry.answeredAt = answeredAt;
             });
             res.socket?.destroy();
             return;
@@ -374,6 +398,7 @@ export async function startProxy(upstreamUrl: string): Promise<ChainProxy> {
           arrived.forEach((entry, i) => {
             entry.answerBytes = Buffer.byteLength(text);
             entry.how = answers[i]?.how ?? 'passed';
+            entry.answeredAt = answeredAt;
           });
           const stall = answers.find((a) => a.stall !== undefined)?.stall;
           if (stall !== undefined) {

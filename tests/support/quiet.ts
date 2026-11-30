@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import pg from 'pg';
-import { decodeEventLog, parseAbi, type Abi, type Address, type Hex } from 'viem';
+import { decodeEventLog, keccak256, parseAbi, type Abi, type Address, type Hex } from 'viem';
 import type { HDAccount } from 'viem/accounts';
 import { closeEach } from './close';
 import type { Counted } from './proxy';
@@ -227,11 +227,18 @@ export interface Sent {
   /** Each request the courier made from the bet's post to its outcome, in order. */
   requests: Counted[];
   /**
-   * Wall time from the moment before the post, in ms: to the node's answer to the hand-off, as the records hold its
-   * time (`answered_at`); to the courier's first sight of the Cross's receipt, which is not the fill block's own time
-   * (that is `chain.fillBlock`, on the chain's clock); and to the outcome's write.
+   * Wall time from the moment before the post's HTTP request, in ms: to the hand-off's arrival at the proxy, the request
+   * that carried the Cross's own bytes (`handOff`); to the node's answer to the hand-off, as the records hold its time
+   * (`answered_at`); to the courier's first sight of the Cross's receipt, which is not the fill block's own time (that is
+   * `chain.fillBlock`, on the chain's clock); and to the outcome's write. -1 where there was none.
    */
-  wall: { toAnswer: number; toReceiptSeen: number; toOutcome: number };
+  wall: { toHandOff: number; toAnswer: number; toReceiptSeen: number; toOutcome: number };
+  /**
+   * The hand-off as the proxy observed it, tied to the transaction by its bytes: the requests that carried the Cross's own
+   * bytes, and the first of them, with when it arrived and when it was answered, as times of the wall clock, and how it
+   * was dealt with; null where no request carried them.
+   */
+  handOff: { requestsOfItsBytes: number; arrivedAt: string; answeredAt: string | null; how: string } | null;
   chain: { postedAt: { number: bigint; time: bigint }; fillBlock: { number: bigint; time: bigint }; expiry: bigint };
   coins: { bettor: bigint; maker: bigint; positions: bigint; keyPol: bigint };
   signed: number;
@@ -277,11 +284,18 @@ export async function oneCent(stack: Stack, pool: pg.Pool, B: HDAccount, gameId:
     [bet],
   );
   const ms = (d: Date | null) => (d === null ? -1 : d.getTime() - t0);
+  // The hand-off: the requests at the proxy that carried the Cross's own bytes, matched by its transaction's hash.
+  const ofItsBytes = cross.tx_hash === null ? [] : requests.filter((c) => c.method === 'eth_sendRawTransaction' && c.sent !== undefined && keccak256(c.sent as Hex).toLowerCase() === String(cross.tx_hash).toLowerCase());
+  const handed = ofItsBytes[0];
   return {
     bet,
     cross,
     requests,
-    wall: { toAnswer: ms(cross.answered_at), toReceiptSeen: ms(cross.receipt_seen_at), toOutcome: ms(cross.outcome_at) },
+    wall: { toHandOff: handed === undefined ? -1 : handed.arrivedAt - t0, toAnswer: ms(cross.answered_at), toReceiptSeen: ms(cross.receipt_seen_at), toOutcome: ms(cross.outcome_at) },
+    handOff:
+      handed === undefined
+        ? null
+        : { requestsOfItsBytes: ofItsBytes.length, arrivedAt: new Date(handed.arrivedAt).toISOString(), answeredAt: handed.answeredAt === undefined ? null : new Date(handed.answeredAt).toISOString(), how: handed.how },
     chain: { postedAt: at, fillBlock: fill === null ? { number: -1n, time: -1n } : { number: BigInt(fill.number), time: BigInt(fill.timestamp) }, expiry: until },
     coins: {
       bettor: (await balance(stack, B.address)) - before.bettor,
@@ -365,13 +379,16 @@ export async function at1912(stack: Stack, pool: pg.Pool, first: number): Promis
 
 /**
  * The bet after a quiet spell held to what the method promises: filled once inside its life, the fill block before
- * 7:12:30; its send checks read the earlier anchor's and the earlier receipt's headers by number, once each, and the
- * final block's own height once more; nothing read by hash but the new receipt's own block; and no other header read
- * below the window.
+ * 7:12:30; handed off once, by one request of its own bytes that arrived at the proxy after the post's request and no
+ * later than the node's answer the records hold; its send checks read the earlier anchor's and the earlier receipt's
+ * headers by number, once each, and the final block's own height once more; nothing read by hash but the new receipt's
+ * own block; and no other header read below the window.
  */
 export function heldAfterQuiet(r: { sent: Sent; target: bigint; makerDelta: bigint; ancestry: Ancestry }, earlier: Earlier): void {
   const { sent, target, ancestry } = r;
   filledOnce(sent, r.makerDelta);
+  assert.equal(sent.handOff?.requestsOfItsBytes, 1, `one request at the proxy carried the Cross's own bytes: ${JSON.stringify(sent.handOff)}`);
+  assert.ok(sent.wall.toHandOff >= 0 && sent.wall.toHandOff <= sent.wall.toAnswer, `the hand-off arrived after the post's request and no later than the answer the records hold: ${JSON.stringify(sent.wall)}`);
   assert.ok(sent.chain.postedAt.time >= target && sent.chain.postedAt.time <= target + 2n, `posted at the block of 19:12:00, or the next: ${centralClock(sent.chain.postedAt.time)}`);
   assert.equal(sent.chain.expiry, target + 30n, 'good until 19:12:30');
   assert.ok(sent.chain.fillBlock.time < sent.chain.expiry, `the fill block's time, ${centralClock(sent.chain.fillBlock.time)}, before 19:12:30`);
@@ -457,6 +474,7 @@ export function said(what: string, r: { sent: Sent; target: bigint; ancestry: An
       ...extra,
       chain: { postedAt: { number: String(s.chain.postedAt.number), clock: centralClock(s.chain.postedAt.time) }, fillBlock: { number: String(s.chain.fillBlock.number), clock: centralClock(s.chain.fillBlock.time) }, expiry: centralClock(s.chain.expiry), proofF: s.cross.proofF },
       wallMs: s.wall,
+      handOff: s.handOff,
       ancestry: { deep: r.ancestry.deep.map(String), atF: r.ancestry.atF, otherByNumber: r.ancestry.other.map(String), byHash: r.ancestry.byHash.length },
       requests: byMethod(s.requests),
       databaseCommands: s.commands,
