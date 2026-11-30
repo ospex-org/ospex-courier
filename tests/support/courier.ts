@@ -251,7 +251,8 @@ async function launch(entry: string, env: CourierEnv & { COURIER_TEST_HOLDS?: st
 // exactly as it carried it and what each answer said, the check's two headers whole, and the multicall's probes of each
 // call beside the header its reference names; what the rig did to its chain from ten seconds before the start to its
 // end, and the chain's new heads as the chain announced them, on the same clock; and, from its database, a count of
-// each life's admissions, reservations, signatures and sends, so that work before the failed start is told from work
+// each life's admissions, Crosses, signatures and sends, with the reservations its Crosses hold (a life's every
+// reservation is not on record, and the print says so), so that work before the failed start is told from work
 // after it. And where a file's close finds its sends do not match its records, the same print of the couriers, their
 // records and the journals is made there, before the database is dropped (printAtClose, tests/support/stack.ts).
 
@@ -481,12 +482,12 @@ function printVerdicts(say: (message: string) => void, s: Started, node: Record<
   for (const name of ['relaySenderSlot', 'overrideTaken', 'timedCall', 'finalized', 'baseFee', 'tip', 'trace']) say(`  ${name}: ${part(node[name])}`);
 }
 
-/** A load's two ends as one line: the busy share of every core over the window, the free memory at each end, and this process's own event-loop delay. */
+/** A load's two ends as one line: the busy share of all the cores together over the window (not each core's), the free memory at each end, and this process's own event-loop delay. */
 function loadLine(a: Load, b: Load | null): string {
   if (b === null) return `at its launch, ${clock(a.at)}: ${a.freeMb} MB free of ${a.totalMb} MB, ${a.cores} cores; no reading at its end`;
   const busy = b.total > a.total ? Math.round((1 - (b.idle - a.idle) / (b.total - a.total)) * 100) : null;
   return (
-    `from its launch at ${clock(a.at)} to ${clock(b.at)} (${b.at - a.at} ms): every core of ${a.cores} busy ${busy === null ? 'an unread share' : `${busy}%`} of the time; ` +
+    `from its launch at ${clock(a.at)} to ${clock(b.at)} (${b.at - a.at} ms): the ${a.cores} cores together busy ${busy === null ? 'an unread share' : `${busy}%`} of the time; ` +
     `${a.freeMb} MB free at the launch and ${b.freeMb} MB at the end, of ${a.totalMb} MB; this test process's event loop delayed at most ${b.loopMaxMs === null ? 'an unmeasured time' : `${b.loopMaxMs} ms`}`
   );
 }
@@ -510,7 +511,7 @@ async function printStartEvidence(say: (message: string) => void, s: Started): P
   for (const j of allJournals()) {
     const made = j.entries.filter((e) => e.arrivedAt >= s.launchedAt && e.arrivedAt <= to);
     if (made.length === 0) continue;
-    say(`  the requests of its start through ${j.label}: ${made.length}, each with its block reference as it carried it`);
+    say(`  the requests of its start through ${j.label}: ${made.length}, each with its block reference as it carried it, and the times it arrived at the proxy and the proxy answered it (bounds of what the proxy saw, not the courier's own clock)`);
     for (const e of made.slice(0, 160)) say(`    ${entryLine(e)}`);
     if (made.length > 160) say(`    … ${made.length - 160} more left out …`);
     const whole = (hash: string | undefined) => {
@@ -528,7 +529,7 @@ async function printStartEvidence(say: (message: string) => void, s: Started): P
     say(`  ${r.label}, from ten seconds before the start to a second after it: the mining set last before that by ${mode === undefined ? 'nothing the rig kept' : `${mode.what}, at ${clock(mode.at)}`}; ${actions.length} action${actions.length === 1 ? '' : 's'}`);
     for (const a of actions) say(`    ${clock(a.at)} to ${a.done === null ? 'not done' : clock(a.done)} ${printable(a.what, [])}${a.answer === null ? '' : `: ${printable(a.answer, [])}`}`);
     if (r.headsUnwatched !== null) say(`    the chain's new heads not watched: ${r.headsUnwatched}`);
-    else say(`    the chain's new heads as it announced them in the start: ${heads.length === 0 ? 'none' : heads.map((h) => `${clock(h.at)} block ${h.number} ${h.hash} time ${h.time} parent ${h.parent}`).join('; ')}`);
+    else say(`    the chain's new heads as it announced them in the start (an announcement not seen is no proof that no head changed): ${heads.length === 0 ? 'none announced' : heads.map((h) => `${clock(h.at)} block ${h.number} ${h.hash} time ${h.time} parent ${h.parent}`).join('; ')}`);
   }
   if (s.databaseUrl !== undefined) await census(say, s.databaseUrl, s);
 }
@@ -541,7 +542,7 @@ async function printProcesses(say: (message: string) => void, s: Started): Promi
   }
   const p = await s.processes;
   const when =
-    `asked for ${p.askedAt - p.verdictAt} ms after the check's failed line reached this test process (at ${clock(p.verdictAt)}), ` +
+    `an observation after the verdict, not at it: asked for ${p.askedAt - p.verdictAt} ms after the check's failed line reached this test process (at ${clock(p.verdictAt)}), ` +
     `and answered ${p.answeredAt - p.askedAt} ms after that (at ${clock(p.answeredAt)})`;
   if (p.rows === null || p.rows.length === 0) {
     say(`the machine's processes: ${p.note ?? 'not read'}; ${when}`);
@@ -584,9 +585,10 @@ const takesOf = (lines: readonly string[]): Array<{ lane: string; epoch: string 
 /**
  * Each life on one database, counted from its records and its lines while the database stands: its admissions and its
  * recorded refusals by its run's lines of events, its refusals before admission by its own lines, the Crosses made under
- * the lanes it took and their states, its signatures at its signer where its hooks were open (else its Crosses' signed
- * records), and the sends of its Crosses' transactions at the proxies, with every send in its window. The failing life is
- * named, so work before the failed start is told from work after it.
+ * the lanes it took and their states, with the reservations those Crosses hold (not every reservation it made, which is
+ * not on record, and is printed as not captured), its signatures at its signer where its hooks were open (else its
+ * Crosses' signed records), and the sends of its Crosses' transactions at the proxies, with every send in its window. The
+ * failing life is named, so work before the failed start is told from work after it. No count here is called complete.
  */
 async function census(say: (message: string) => void, databaseUrl: string, failing: Started): Promise<void> {
   const lives = started.filter((x) => x.databaseUrl === databaseUrl);
@@ -612,8 +614,8 @@ async function census(say: (message: string) => void, databaseUrl: string, faili
         takes.length === 0
           ? []
           : (
-              await client.query<{ state: string; tx_hash: string | null; hand_offs: number }>(
-                'SELECT state, tx_hash, hand_offs FROM crosses WHERE (lane, epoch::text) IN (SELECT * FROM unnest($1::text[], $2::text[]))',
+              await client.query<{ state: string; tx_hash: string | null; hand_offs: number; reservation: string | null }>(
+                'SELECT state, tx_hash, hand_offs, reservation::text AS reservation FROM crosses WHERE (lane, epoch::text) IN (SELECT * FROM unnest($1::text[], $2::text[])) ORDER BY crosses.reservation',
                 [takes.map((t) => t.lane), takes.map((t) => t.epoch)],
               )
             ).rows;
@@ -623,10 +625,17 @@ async function census(say: (message: string) => void, databaseUrl: string, faili
       const hashes = new Set(crosses.map((c) => c.tx_hash?.toLowerCase()).filter((h): h is string => typeof h === 'string'));
       const own = sends.filter((e) => e.tx !== null && hashes.has(e.tx)).length;
       const inWindow = sends.filter((e) => e.arrivedAt >= life.launchedAt && e.arrivedAt <= (life.exitedAt ?? Date.now())).length;
-      const signatures = life.hooks !== null ? `${life.hooks.signed.length} at its signer` : `${hashes.size} by its Crosses' signed records (its signer not open to the test)`;
+      const signatures = life.hooks !== null ? `${life.hooks.signed.length} at its signer` : `${hashes.size} by its Crosses' signed records (its signer not open to the test: not every attempt of it)`;
+      // A reservation precedes its Cross. The courier keeps only a lane's current reservation and writes no line per
+      // reservation, and its refusal lines do not carry one: so a life's reservations are not all on record, and only
+      // those its Crosses hold are printed, as those.
+      const held = crosses.map((c) => c.reservation).filter((r): r is string => r !== null);
+      const reservations =
+        `the reservation numbers its Crosses hold, those only: ${held.length === 0 ? 'none, as it made no Cross' : held.join(', ')}; ` +
+        `every reservation it made: not captured, because the courier keeps only a lane's current reservation and writes no line per reservation, and its refusal lines do not carry one`;
       say(
         `    ${named}: admitted ${kinds['order received'] ?? 0}; refused on record ${(kinds['order refused'] ?? 0) + (kinds['bet refused'] ?? 0)}; refused before admission ${refusedLines.length}${refused === '' ? '' : ` (${refused})`}; ` +
-          `lanes taken ${takes.length === 0 ? 'none' : takes.map((t) => `${t.lane} at epoch ${t.epoch}`).join(', ')}; Crosses made under them ${crosses.length}${states === '' ? '' : ` (${states})`}, recorded hand-offs ${crosses.reduce((n, c) => n + c.hand_offs, 0)}; ` +
+          `lanes taken ${takes.length === 0 ? 'none' : takes.map((t) => `${t.lane} at epoch ${t.epoch}`).join(', ')}; ${reservations}; Crosses made under them ${crosses.length}${states === '' ? '' : ` (${states})`}, recorded hand-offs ${crosses.reduce((n, c) => n + c.hand_offs, 0)}; ` +
           `signatures ${signatures}; sends of its Crosses' transactions at the proxies ${own}; sends of any transaction while it lived ${inWindow}`,
       );
     }

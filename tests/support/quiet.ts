@@ -227,18 +227,21 @@ export interface Sent {
   /** Each request the courier made from the bet's post to its outcome, in order. */
   requests: Counted[];
   /**
-   * Wall time from the moment before the post's HTTP request, in ms: to the hand-off's arrival at the proxy, the request
-   * that carried the Cross's own bytes (`handOff`); to the node's answer to the hand-off, as the records hold its time
-   * (`answered_at`); to the courier's first sight of the Cross's receipt, which is not the fill block's own time (that is
-   * `chain.fillBlock`, on the chain's clock); and to the outcome's write. -1 where there was none.
+   * Wall times, in ms. `toHandOff` runs from the post's HTTP request, taken immediately before it was made (after the
+   * bettor's signature and the body's preparation: `handOff.requestAt`), to the hand-off's arrival at the proxy, the
+   * request that carried the Cross's own bytes. The other three run from the moment before the bet was signed and posted,
+   * as they always have: to the node's answer to the hand-off, as the records hold its time (`answered_at`); to the
+   * courier's first sight of the Cross's receipt, which is not the fill block's own time (that is `chain.fillBlock`, on
+   * the chain's clock); and to the outcome's write. -1 where there was none.
    */
   wall: { toHandOff: number; toAnswer: number; toReceiptSeen: number; toOutcome: number };
   /**
-   * The hand-off as the proxy observed it, tied to the transaction by its bytes: the requests that carried the Cross's own
-   * bytes, and the first of them, with when it arrived and when it was answered, as times of the wall clock, and how it
-   * was dealt with; null where no request carried them.
+   * The hand-off as the proxy observed it, tied to the transaction by its bytes: the post's HTTP request's start, the
+   * requests that carried the Cross's own bytes, and the first of them, with when it arrived at the proxy and when the
+   * proxy answered it, as times of the wall clock, and how it was dealt with; null where no request carried them. The
+   * proxy's times bound what it saw; they are not the courier's own clock.
    */
-  handOff: { requestsOfItsBytes: number; arrivedAt: string; answeredAt: string | null; how: string } | null;
+  handOff: { requestAt: string; requestsOfItsBytes: number; arrivedAt: string; answeredAt: string | null; how: string } | null;
   chain: { postedAt: { number: bigint; time: bigint }; fillBlock: { number: bigint; time: bigint }; expiry: bigint };
   coins: { bettor: bigint; maker: bigint; positions: bigint; keyPol: bigint };
   signed: number;
@@ -291,11 +294,17 @@ export async function oneCent(stack: Stack, pool: pg.Pool, B: HDAccount, gameId:
     bet,
     cross,
     requests,
-    wall: { toHandOff: handed === undefined ? -1 : handed.arrivedAt - t0, toAnswer: ms(cross.answered_at), toReceiptSeen: ms(cross.receipt_seen_at), toOutcome: ms(cross.outcome_at) },
+    wall: { toHandOff: handed === undefined ? -1 : handed.arrivedAt - taken.requestAt, toAnswer: ms(cross.answered_at), toReceiptSeen: ms(cross.receipt_seen_at), toOutcome: ms(cross.outcome_at) },
     handOff:
       handed === undefined
         ? null
-        : { requestsOfItsBytes: ofItsBytes.length, arrivedAt: new Date(handed.arrivedAt).toISOString(), answeredAt: handed.answeredAt === undefined ? null : new Date(handed.answeredAt).toISOString(), how: handed.how },
+        : {
+            requestAt: new Date(taken.requestAt).toISOString(),
+            requestsOfItsBytes: ofItsBytes.length,
+            arrivedAt: new Date(handed.arrivedAt).toISOString(),
+            answeredAt: handed.answeredAt === undefined ? null : new Date(handed.answeredAt).toISOString(),
+            how: handed.how,
+          },
     chain: { postedAt: at, fillBlock: fill === null ? { number: -1n, time: -1n } : { number: BigInt(fill.number), time: BigInt(fill.timestamp) }, expiry: until },
     coins: {
       bettor: (await balance(stack, B.address)) - before.bettor,
@@ -388,7 +397,15 @@ export function heldAfterQuiet(r: { sent: Sent; target: bigint; makerDelta: bigi
   const { sent, target, ancestry } = r;
   filledOnce(sent, r.makerDelta);
   assert.equal(sent.handOff?.requestsOfItsBytes, 1, `one request at the proxy carried the Cross's own bytes: ${JSON.stringify(sent.handOff)}`);
-  assert.ok(sent.wall.toHandOff >= 0 && sent.wall.toHandOff <= sent.wall.toAnswer, `the hand-off arrived after the post's request and no later than the answer the records hold: ${JSON.stringify(sent.wall)}`);
+  // The three times on one wall clock, each where it was taken: the post's HTTP request's start, the hand-off's arrival
+  // at the proxy, and the node's answer as the records hold it.
+  const requestAt = Date.parse(String(sent.handOff?.requestAt));
+  const arrivedAt = Date.parse(String(sent.handOff?.arrivedAt));
+  const answeredAt = sent.cross.answered_at === null ? Number.NaN : sent.cross.answered_at.getTime();
+  assert.ok(
+    requestAt <= arrivedAt && arrivedAt <= answeredAt,
+    `the hand-off arrived after the post's HTTP request began and no later than the answer the records hold: ${JSON.stringify({ handOff: sent.handOff, answeredAt: sent.cross.answered_at, wall: sent.wall })}`,
+  );
   assert.ok(sent.chain.postedAt.time >= target && sent.chain.postedAt.time <= target + 2n, `posted at the block of 19:12:00, or the next: ${centralClock(sent.chain.postedAt.time)}`);
   assert.equal(sent.chain.expiry, target + 30n, 'good until 19:12:30');
   assert.ok(sent.chain.fillBlock.time < sent.chain.expiry, `the fill block's time, ${centralClock(sent.chain.fillBlock.time)}, before 19:12:30`);
