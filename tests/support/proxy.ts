@@ -1,7 +1,7 @@
 import { createServer, request as httpRequest, type Server } from 'node:http';
 import { once } from 'node:events';
-import { keccak256 } from 'viem';
-import { answerOf, heldChecked, namedBy, openJournal, takeHeld, type JournalEntry } from './journal';
+import { keccak256, type Hex } from 'viem';
+import { answerOf, callOf, headerFor, headerOf, heldChecked, isMulticall, namedBy, openJournal, probeDiffers, probeOf, refOf, starting, takeHeld, type JournalEntry } from './journal';
 
 // A small proxy between the courier and the chain, which the tests control.
 // It counts requests and their bytes, by method, as they ARRIVE, so a request
@@ -12,7 +12,8 @@ import { answerOf, heldChecked, namedBy, openJournal, takeHeld, type JournalEntr
 // the test decides which block is final. Everything the courier asks of the
 // chain goes through it, and nothing else does: the tests speak to the chain on
 // the rig's own address. It outlives a courier's restart, so its counts are
-// across the lives of the process.
+// across the lives of the process. Each request's own arrival and answer are
+// timed, so a hand-off is tied to its transaction by its bytes and its time.
 
 export interface Counted {
   method: string;
@@ -20,11 +21,14 @@ export interface Counted {
   /** The answer's bytes once answered; 0 while the request is still being answered. */
   answerBytes: number;
   /** How the proxy dealt with it: `arrived` until it has been answered. */
-  how: 'arrived' | 'passed' | 'refused' | 'answered' | 'held' | 'dropped' | 'withheld' | 'passedThenRefused';
+  how: 'arrived' | 'passed' | 'refused' | 'answered' | 'held' | 'dropped' | 'withheld' | 'passedThenRefused' | 'stalledBody';
   /** A raw transaction's own bytes, as the request carried them, so that one transaction's requests are counted by its bytes. */
   sent?: string;
   /** Any other request's params, as it carried them: the block a count or a block's read names, among them. */
   params?: unknown[];
+  /** When the request arrived at the proxy, and when the proxy answered it, in ms since the epoch: what one request's own time was. */
+  arrivedAt: number;
+  answeredAt?: number;
 }
 
 /** The courier's sends, which this build must never make: counted at the proxy as they arrive. */
@@ -56,6 +60,13 @@ export type Rule =
    * under the rule then in force.
    */
   | { kind: 'hold'; released: Promise<void>; arrived: () => void; when?: (params: unknown[]) => boolean }
+  /**
+   * Pass the request on, and send the chain's answer's status, its headers and the first half of its body, then hold
+   * the rest until released, where `when` picks the request by its params (every request of the method without it):
+   * an answer whose body stops partway. Released, the connection is closed, the rest never sent. `arrived` is told of
+   * the first one stalled.
+   */
+  | { kind: 'stallBody'; released: Promise<void>; arrived: () => void; when?: (params: unknown[]) => boolean }
   /** Answer nothing: the connection is closed with no answer, as a node that dropped the request. */
   | { kind: 'drop' }
   /** The next request only: its connection closed before the request reaches the node, with no answer; the rule goes as it arrives. */
@@ -104,6 +115,12 @@ export interface ChainProxy {
    * lets none go that is held already.
    */
   hold(method: string, when?: (params: unknown[]) => boolean): { arrived: Promise<void>; release(then?: Rule | null): void };
+  /**
+   * The requests of the method that `when` picks (every one without it) are answered with the chain's answer's status,
+   * headers and the first half of its body, and the rest held until `release`, which closes their connections and lifts
+   * the rule; `arrived` resolves when the first such answer has begun.
+   */
+  stallBody(method: string, when?: (params: unknown[]) => boolean): { arrived: Promise<void>; release(): void };
   /**
    * The changes seen of a final block the test held at a height and not yet said, each said whole: a hash, in an answer
    * the proxy gave for a block at that height, other than the one the block had when it was held; or another hash at
@@ -242,7 +259,7 @@ export async function startProxy(upstreamUrl: string): Promise<ChainProxy> {
     return { text: await upstream(raw ?? JSON.stringify({ ...req, params })), standIn: false };
   }
 
-  async function answerOne(req: JsonRpcRequest, raw: string): Promise<{ text: string | null; how: Counted['how'] }> {
+  async function answerOne(req: JsonRpcRequest, raw: string): Promise<{ text: string | null; how: Counted['how']; stall?: Promise<void> }> {
     const params = req.params ?? [];
     const rule = rules.get(req.method);
     if (rule?.kind === 'drop') return { text: null, how: 'dropped' };
@@ -299,6 +316,11 @@ export async function startProxy(upstreamUrl: string): Promise<ChainProxy> {
       if (!('result' in answer)) return { text, how: 'passed' };
       return { text: JSON.stringify({ ...answer, result: rule.result(params, answer.result) }), how: 'answered' };
     }
+    if (rule?.kind === 'stallBody' && (rule.when === undefined || rule.when(params))) {
+      rule.arrived();
+      const passed = await passOn(req, params, raw);
+      return { text: passed.text, how: 'stalledBody', stall: rule.released };
+    }
     if (rule?.kind === 'hold' && (rule.when === undefined || rule.when(params))) {
       rule.arrived();
       await rule.released;
@@ -325,29 +347,49 @@ export async function startProxy(upstreamUrl: string): Promise<ChainProxy> {
       }
       const list = Array.isArray(parsed) ? parsed : [parsed];
       // Counted now, as they arrive: what the courier asked is on record before the node has said anything.
+      const arrivedAt = Date.now();
       const arrived: Counted[] = list.map((r) => ({
         method: r.method,
         requestBytes: Buffer.byteLength(raw),
         answerBytes: 0,
         how: 'arrived' as const,
+        arrivedAt,
         ...(r.method === 'eth_sendRawTransaction' && typeof r.params?.[0] === 'string' ? { sent: r.params[0] } : {}),
         ...(r.method !== 'eth_sendRawTransaction' && Array.isArray(r.params) ? { params: r.params } : {}),
       }));
       counted.push(...arrived);
-      const logged: JournalEntry[] = list.map((r) => ({ n: ++journalled, method: r.method, named: namedBy(r.method, r.params ?? []), arrivedAt: Date.now(), answeredAt: null, how: 'arrived', answer: null }));
+      const logged: JournalEntry[] = list.map((r) => {
+        const params = r.params ?? [];
+        const rawTx = r.method === 'eth_sendRawTransaction' && typeof params[0] === 'string' && /^0x[0-9a-fA-F]*$/.test(params[0]) ? keccak256(params[0] as Hex).toLowerCase() : null;
+        return { n: ++journalled, method: r.method, named: namedBy(r.method, params), ref: refOf(r.method, params), call: callOf(r.method, params), tx: rawTx, arrivedAt, answeredAt: null, how: 'arrived', answer: null, header: null };
+      });
       journal.entries.push(...logged);
       Promise.all(list.map((r) => answerOne(r, JSON.stringify(r)))).then(
         (answers) => {
+          const answeredAt = Date.now();
           logged.forEach((entry, i) => {
-            entry.answeredAt = Date.now();
+            const text = answers[i]?.text ?? null;
+            const params = list[i]?.params ?? [];
+            entry.answeredAt = answeredAt;
             entry.how = answers[i]?.how ?? 'passed';
-            entry.answer = answerOf(entry.method, answers[i]?.text ?? null);
-            checkHeld(entry.method, list[i]?.params ?? [], answers[i]?.text ?? null);
+            entry.answer = answerOf(entry.method, text);
+            entry.header = headerOf(entry.method, text);
+            // While a courier starts, a multicall's three block probes, decoded from the answer as it is passed on, beside
+            // the header its block reference names: the start's node check's own call, as the courier read it.
+            if (starting.open > 0 && isMulticall(entry.method, params)) {
+              const ref = params[1] as { blockHash?: unknown } | undefined;
+              const header = typeof ref?.blockHash === 'string' ? headerFor(journal, ref.blockHash) : null;
+              const probe = probeOf(text);
+              entry.probe = probe;
+              entry.against = { header, differs: probeDiffers(probe, header) };
+            }
+            checkHeld(entry.method, params, text);
           });
           if (answers.some((a) => a.text === null)) {
             // Dropped: the connection is closed with no answer at all.
             arrived.forEach((entry, i) => {
               entry.how = answers[i]?.how ?? 'dropped';
+              entry.answeredAt = answeredAt;
             });
             res.socket?.destroy();
             return;
@@ -356,7 +398,16 @@ export async function startProxy(upstreamUrl: string): Promise<ChainProxy> {
           arrived.forEach((entry, i) => {
             entry.answerBytes = Buffer.byteLength(text);
             entry.how = answers[i]?.how ?? 'passed';
+            entry.answeredAt = answeredAt;
           });
+          const stall = answers.find((a) => a.stall !== undefined)?.stall;
+          if (stall !== undefined) {
+            // The whole length declared, half the body sent, and the rest held: the client waits for bytes that never come.
+            res.writeHead(200, { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(text)) });
+            res.write(text.slice(0, Math.floor(text.length / 2)));
+            void stall.then(() => res.socket?.destroy());
+            return;
+          }
           res.writeHead(200, { 'content-type': 'application/json' });
           res.end(text);
         },
@@ -426,6 +477,22 @@ export async function startProxy(upstreamUrl: string): Promise<ChainProxy> {
     finalFollows(lag) {
       changed(lag === null ? 'the final block no longer follows the head' : `the final block follows the head, ${lag} below it`);
       finalLag = lag;
+    },
+    stallBody(method, when) {
+      let release = () => undefined as void;
+      let arrivedResolve = () => undefined as void;
+      const released = new Promise<void>((resolve) => (release = resolve));
+      const arrived = new Promise<void>((resolve) => (arrivedResolve = resolve));
+      changed(`${method}: the rule stallBody${when === undefined ? '' : ', of the requests it picks'}`);
+      rules.set(method, { kind: 'stallBody', released, arrived: () => arrivedResolve(), ...(when === undefined ? {} : { when }) });
+      return {
+        arrived,
+        release: () => {
+          changed(`${method}: the stalled answers closed, the rule lifted`);
+          rules.delete(method);
+          release();
+        },
+      };
     },
     hold(method, when) {
       let release = () => undefined as void;

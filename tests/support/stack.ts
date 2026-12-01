@@ -6,7 +6,7 @@ import pg from 'pg';
 import { keccak256, type Hex } from 'viem';
 import { closeEach } from './close';
 import { testServer } from './database';
-import { startCourier, startHookedCourier, type CourierProcess, type HookControl } from './courier';
+import { printAtClose, startCourier, startHookedCourier, type CourierProcess, type HookControl } from './courier';
 import { testKeystoreFor } from './keystore';
 export type { CourierProcess };
 import { startProxy, type ChainProxy, type Sends } from './proxy';
@@ -20,7 +20,8 @@ import { startTcpRelay, type TcpRelay } from './tcp';
 // and asserts that it never asked the node to sign anything, and that it sent no
 // transaction but the Crosses its records hold as handed to the node, each
 // once by its own bytes, unless the file names why its records cannot be held
-// to its sends (`sendsApart`).
+// to its sends (`sendsApart`). Where those checks will fail, the couriers'
+// print is made before the database is dropped (tests/support/courier.ts).
 
 export interface Stack {
   rig: Rig;
@@ -55,6 +56,22 @@ export function publishedList(reporters: string[]): string {
   return file;
 }
 
+/** Whether the close's checks of the sends against the records will fail: the same rules as its assertions, read first. */
+function sendsMismatch(sends: Sends, sent: string[], handed: string[], apart: StackOptions['sendsApart']): boolean {
+  if (sends.eth_sendTransaction !== 0) return true;
+  if (apart !== undefined && 'copies' in apart) return false;
+  if (apart !== undefined && 'unsent' in apart) {
+    const left = [...handed];
+    for (const s of sent) {
+      const i = left.indexOf(s);
+      if (i < 0) return true;
+      left.splice(i, 1);
+    }
+    return false;
+  }
+  return JSON.stringify([...sent].sort()) !== JSON.stringify([...handed].sort());
+}
+
 /** Starts the stack's courier: through the production start file, or through the tests' start file where `hooked`. */
 function launchCourier(env: Stack['env'], options: { hooked?: boolean; holds?: string }): Promise<CourierProcess & { hooks?: HookControl }> {
   return options.hooked === true || options.holds !== undefined ? startHookedCourier(env, options.holds ?? '') : startCourier(env);
@@ -71,6 +88,8 @@ export interface StackOptions {
   genesisTime?: bigint;
   coin?: 'TestCoin' | 'RefusingCoin' | 'FalseCoin';
   blockTime?: number;
+  /** The rig's chain keeps the state at only this many of its latest blocks (tests/support/rig.ts). */
+  keptStates?: number;
   sending?: true;
   /**
    * Why this file's records cannot be held to its sends at the close, in the file's own words. `copies`: its couriers
@@ -87,6 +106,7 @@ export async function startStack(prefix: string, options: StackOptions = {}): Pr
     ...(options.genesisTime === undefined ? {} : { genesisTime: options.genesisTime }),
     ...(options.coin === undefined ? {} : { coin: options.coin }),
     ...(options.blockTime === undefined ? {} : { blockTime: options.blockTime }),
+    ...(options.keptStates === undefined ? {} : { keptStates: options.keptStates }),
   });
   const proxy = await startProxy(rig.url);
   const db = testServer();
@@ -161,6 +181,9 @@ export async function startStack(prefix: string, options: StackOptions = {}): Pr
           } finally {
             await records.end();
           }
+          // Where the checks below will fail, the couriers, their records and the journals are printed now, while the
+          // database and the proxies' journals stand.
+          if (sendsMismatch(sends, sent, handed, apart)) await printAtClose();
         },
         () => dbRelay.close(),
         () => proxy.close(),

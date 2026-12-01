@@ -63,12 +63,16 @@ export interface Answer {
   status: number;
   body: Record<string, unknown>;
   headers: Headers;
+  /** The wall time, in ms since the epoch, taken immediately before the HTTP request was made: after its body was prepared, and after any signature it carries. */
+  requestAt: number;
 }
 
 export async function post(url: string, path: string, body: unknown, headers: Record<string, string> = {}): Promise<Answer> {
-  const res = await fetch(`${url}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: typeof body === 'string' ? body : JSON.stringify(body) });
+  const init = { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: typeof body === 'string' ? body : JSON.stringify(body) };
+  const requestAt = Date.now();
+  const res = await fetch(`${url}${path}`, init);
   const text = await res.text();
-  return { status: res.status, body: text === '' ? {} : (JSON.parse(text) as Record<string, unknown>), headers: res.headers };
+  return { status: res.status, body: text === '' ? {} : (JSON.parse(text) as Record<string, unknown>), headers: res.headers, requestAt };
 }
 
 let nonces = 1_000n;

@@ -15,6 +15,7 @@ import {
 } from 'viem';
 import { mnemonicToAccount, type HDAccount } from 'viem/accounts';
 import { MULTICALL_ADDRESS } from '../../courier/chain/abi';
+import { openRigTimeline, type RigAction, type RigTimeline } from './journal';
 
 // The chain rig: a local chain (anvil) with the set deployed from the
 // contracts repository pinned as a submodule, from its build artifacts. A
@@ -24,7 +25,9 @@ import { MULTICALL_ADDRESS } from '../../courier/chain/abi';
 // bootstrapped and finalized; the relay; a signpost with the set's entry,
 // added through the timelock as it will be live; accounts with coin, an
 // allowance to the positions contract and the relay registered. Every
-// contract of the set is the production contract.
+// contract of the set is the production contract. What the rig does to its
+// chain is kept on its timeline (tests/support/journal.ts), on the clock the
+// proxy's journal keeps, for the print of a courier's start.
 
 const ARTIFACTS = new URL('../../contracts/out/', import.meta.url);
 
@@ -109,8 +112,16 @@ export interface Rig {
   time(): Promise<bigint>;
   /** One more game, created by the creator; its start written by the reporter when `startWritten` is true. Returns its id. */
   createGame(options?: { startWritten?: boolean }): Promise<bigint>;
+  /**
+   * What the rig did to its chain, on the clock the proxy's journal keeps: each mining or time change, snapshot or revert
+   * and each transaction of its own, with when it began and ended; and the chain's new heads while a courier starts.
+   */
+  timeline: RigTimeline;
   close(): Promise<void>;
 }
+
+/** The rig's requests that change its chain, kept on its timeline: the chain's own methods, and a transaction it sends. */
+const CHANGES = /^(anvil_|evm_)|^eth_sendRawTransaction$|^eth_sendTransaction$/;
 
 export interface ChainProcess {
   process: ChildProcess;
@@ -130,10 +141,13 @@ async function freePort(): Promise<number> {
   });
 }
 
-async function startAnvil(genesisTime?: bigint): Promise<ChainProcess> {
+async function startAnvil(genesisTime?: bigint, keptStates?: number): Promise<ChainProcess> {
   const port = await freePort();
   const at = genesisTime === undefined ? [] : ['--timestamp', genesisTime.toString()];
-  const child = spawn('anvil', ['--port', String(port), '--host', '127.0.0.1', '--chain-id', String(CHAIN_ID), '--silent', ...at], {
+  // A chain that keeps only its latest states: its blocks and receipts are all kept, and so is the state at each of
+  // the latest blocks, the number given; it mines tens of thousands of empty blocks about twice as fast.
+  const kept = keptStates === undefined ? [] : ['--prune-history', String(keptStates)];
+  const child = spawn('anvil', ['--port', String(port), '--host', '127.0.0.1', '--chain-id', String(CHAIN_ID), '--silent', ...at, ...kept], {
     stdio: 'ignore',
     env: { ...process.env, FOUNDRY_DISABLE_NIGHTLY_WARNING: '1' },
   });
@@ -167,9 +181,11 @@ async function startAnvil(genesisTime?: bigint): Promise<ChainProcess> {
  * `blockTime` puts the chain on a clock once the set is deployed and the accounts funded: a block every that many
  * seconds, with its pool open, so a transaction waits for the next block and a test can place one of its own, at a
  * higher tip, before another in the same block. Without it every transaction is mined at once, in a block of its own.
+ * `keptStates` keeps the state at only that many of the latest blocks, every block and receipt still kept: for a chain
+ * that must grow by a day of blocks inside a test's time.
  */
-export async function startRig(options: { genesisTime?: bigint; coin?: 'TestCoin' | 'RefusingCoin' | 'FalseCoin'; blockTime?: number } = {}): Promise<Rig> {
-  const anvil = await startAnvil(options.genesisTime);
+export async function startRig(options: { genesisTime?: bigint; coin?: 'TestCoin' | 'RefusingCoin' | 'FalseCoin'; blockTime?: number; keptStates?: number } = {}): Promise<Rig> {
+  const anvil = await startAnvil(options.genesisTime, options.keptStates);
   const url = `http://127.0.0.1:${anvil.port}`;
   const transport = http(url, { retryCount: 0 });
   const chain = { id: CHAIN_ID, name: 'rig', nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 }, rpcUrls: { default: { http: [url] } } } as const;
@@ -186,11 +202,33 @@ export async function startRig(options: { genesisTime?: bigint; coin?: 'TestCoin
     otherSender: account(7),
   };
   const wallet = (who: HDAccount) => createWalletClient({ account: who, chain, transport });
+  const timeline = openRigTimeline(`the rig's chain on port ${anvil.port}`, `ws://127.0.0.1:${anvil.port}`);
+  /** One of the rig's changes to its chain, kept on its timeline from its start to its end: a raw transaction by its hash alone. */
+  const kept = async <T,>(what: string, work: () => Promise<T>, answered: (v: T) => string | null): Promise<T> => {
+    const action: RigAction = { at: Date.now(), done: null, what, answer: null };
+    timeline.actions.push(action);
+    try {
+      const v = await work();
+      action.answer = answered(v);
+      return v;
+    } catch (err) {
+      action.answer = `failed (${err instanceof Error ? err.name : typeof err})`;
+      throw err;
+    } finally {
+      action.done = Date.now();
+    }
+  };
+  const said = (v: unknown): string | null => (typeof v === 'string' ? (v.length > 80 ? `${v.slice(0, 80)}…` : v) : v === null || v === undefined ? null : typeof v === 'boolean' || typeof v === 'number' ? String(v) : 'answered');
   const rpc = async (method: string, params: unknown[]): Promise<unknown> => {
-    const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
-    const body = (await res.json()) as { result?: unknown; error?: { message: string } };
-    if (body.error) throw new Error(`${method}: ${body.error.message}`);
-    return body.result;
+    const once = async () => {
+      const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
+      const body = (await res.json()) as { result?: unknown; error?: { message: string } };
+      if (body.error) throw new Error(`${method}: ${body.error.message}`);
+      return body.result;
+    };
+    if (!CHANGES.test(method)) return once();
+    const shown = method === 'eth_sendRawTransaction' && typeof params[0] === 'string' ? [`a transaction ${keccak256(params[0] as Hex)}`] : params;
+    return kept(`${method} ${JSON.stringify(shown)}`, once, said);
   };
 
   const abis: Record<string, Abi> = {};
@@ -202,12 +240,17 @@ export async function startRig(options: { genesisTime?: bigint; coin?: 'TestCoin
     if (receipt.status !== 'success' || !receipt.contractAddress) throw new Error(`deploying ${name} failed`);
     return receipt.contractAddress;
   };
-  const write = async (who: HDAccount, to: Address, abi: Abi, functionName: string, args: readonly unknown[] = []): Promise<Hex> => {
-    const hash = await wallet(who).sendTransaction({ to, data: encodeFunctionData({ abi, functionName, args } as never), account: who, chain } as never);
-    const receipt = await publicClient.waitForTransactionReceipt({ hash });
-    if (receipt.status !== 'success') throw new Error(`${functionName} on ${to} reverted`);
-    return hash;
-  };
+  const write = (who: HDAccount, to: Address, abi: Abi, functionName: string, args: readonly unknown[] = []): Promise<Hex> =>
+    kept(
+      `a transaction of ${who.address}: ${functionName} on ${to}`,
+      async () => {
+        const hash = await wallet(who).sendTransaction({ to, data: encodeFunctionData({ abi, functionName, args } as never), account: who, chain } as never);
+        const receipt = await publicClient.waitForTransactionReceipt({ hash });
+        if (receipt.status !== 'success') throw new Error(`${functionName} on ${to} reverted`);
+        return hash;
+      },
+      (hash) => hash,
+    );
   const read = async <T,>(to: Address, abi: Abi, functionName: string, args: readonly unknown[] = []): Promise<T> =>
     (await publicClient.readContract({ address: to, abi, functionName, args } as never)) as T;
 
@@ -354,7 +397,9 @@ export async function startRig(options: { genesisTime?: bigint; coin?: 'TestCoin
       return (await publicClient.getBlock()).timestamp;
     },
     createGame,
+    timeline,
     async close() {
+      timeline.closed = true;
       const child = anvil.process;
       if (child.exitCode !== null || child.signalCode !== null) return;
       // The chain's process is held from here until it has exited, and the wait's own timer too: a file's close goes

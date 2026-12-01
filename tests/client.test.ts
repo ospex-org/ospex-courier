@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import { createServer, type ServerResponse } from 'node:http';
 import type { AddressInfo, Socket } from 'node:net';
 import { after, before, test } from 'node:test';
+import { setTimeout as pause } from 'node:timers/promises';
 import { decodeErrorResult, decodeFunctionResult, encodeFunctionData, keccak256, type Abi, type Hex } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { MATCHING_ABI, MULTICALL_ABI, MULTICALL_ADDRESS, RELAY_ABI } from '../courier/chain/abi';
@@ -51,7 +52,62 @@ async function revertedCross(): Promise<Hex> {
   const nonce = Number(BigInt((await rig.rpc('eth_getTransactionCount', [who.address, 'pending'])) as string));
   const block = (await rig.rpc('eth_getBlockByNumber', ['latest', false])) as { baseFeePerGas: Hex };
   const raw = await who.signTransaction({ type: 'eip1559', chainId: 31337, to: rig.addresses.relay, data, value: 0n, nonce, gas: 1_000_000n, maxFeePerGas: BigInt(block.baseFeePerGas) * 2n + 1_000_000_000n, maxPriorityFeePerGas: 1_000_000_000n });
-  return (await rig.rpc('eth_sendRawTransaction', [raw])) as Hex;
+  const hash = (await rig.rpc('eth_sendRawTransaction', [raw])) as Hex;
+  await mined(hash);
+  return hash;
+}
+
+/** How long the set-up waits for a transaction it sent to be mined: one deadline over every read and pause of the wait. */
+const MINED_WITHIN_MS = 30_000;
+
+/** The set-up's own failure: its transaction had no receipt by the deadline, or the chain's answer was not a receipt of it. */
+class NotMinedInTime extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'NotMinedInTime';
+  }
+}
+
+/**
+ * Returns once the chain has the receipt of the transaction already sent as `hash`: any receipt of that hash, a reverted
+ * one too. Nothing is sent again. The chain is read directly, not through the proxy, so the proxy counts only the
+ * case's own reads. One deadline covers every read and every pause: at it, the read in flight is abandoned and the
+ * pause cut short, and the wait fails by name, as it does at once on an answer that is neither null nor that receipt.
+ */
+async function mined(hash: Hex): Promise<void> {
+  const stop = new AbortController();
+  const deadline = setTimeout(() => stop.abort(), MINED_WITHIN_MS);
+  let reads = 0;
+  let answered = 0;
+  try {
+    for (;;) {
+      reads += 1;
+      const res = await fetch(rig.url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_getTransactionReceipt', params: [hash] }),
+        signal: stop.signal,
+      });
+      const body = (await res.json()) as { result?: { transactionHash?: unknown } | null; error?: unknown };
+      answered += 1;
+      if (body.result === null) {
+        await pause(50, undefined, { signal: stop.signal });
+        continue;
+      }
+      const got = body.result?.transactionHash;
+      if (typeof got === 'string' && got.toLowerCase() === hash.toLowerCase()) return;
+      throw new NotMinedInTime(`the set-up's transaction ${hash}: the chain answered its receipt read with ${JSON.stringify(body).slice(0, 200)}`);
+    }
+  } catch (err) {
+    if (err instanceof NotMinedInTime) throw err;
+    if (stop.signal.aborted) {
+      throw new NotMinedInTime(`the set-up's transaction ${hash} was not mined within ${MINED_WITHIN_MS} ms of its send: ${reads} receipt reads made, ${answered} answered, each with no receipt`);
+    }
+    throw new NotMinedInTime(`the set-up's transaction ${hash}: its receipt read failed (${err instanceof Error ? `${err.name}: ${err.message}` : String(err)})`, { cause: err });
+  } finally {
+    clearTimeout(deadline);
+    stop.abort();
+  }
 }
 
 test("the hand-off: one request and no retry; taken only with the expected hash or request-bound already known; every named error is unknown with only its fixed words; other failed answers are unknown; and nothing of the node's raw text comes out", async () => {
