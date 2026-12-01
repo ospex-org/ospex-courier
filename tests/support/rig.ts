@@ -32,7 +32,7 @@ import { openRigTimeline, type RigAction, type RigTimeline } from './journal';
 const ARTIFACTS = new URL('../../contracts/out/', import.meta.url);
 
 /** The pinned commit of the contracts repository: what the entry's commit field carries. */
-export const CONTRACTS_COMMIT: Hex = '0xbaa1fc566cf13552d968fb738ccb8ca3d859666f';
+export const CONTRACTS_COMMIT: Hex = '0xe017cf330a2680afab82b65752611070d5c0bb25';
 
 /** anvil's own test mnemonic; its accounts hold the local chain's coin and nothing else, anywhere. */
 const TEST_MNEMONIC = 'test test test test test test test test test test test junk';
