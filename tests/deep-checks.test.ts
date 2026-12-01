@@ -61,11 +61,14 @@ async function market(): Promise<{ game: bigint; M: Awaited<ReturnType<typeof fu
 /**
  * A rule for the final block's own height read again after a decision's deep reads: once a header more than 260
  * blocks below the head has been read by number, the next header read by number within ten blocks of the head is
- * answered under another hash, once. The heights it changed are kept.
+ * answered under another hash, once. The heights it changed are kept. Where `holdNext`, at that moment, inside the
+ * answer itself, the next read of the final block is held as it arrives: the decision that made this read has ended
+ * before the next look asks for it. `nextAsked` says whether that read arrived within `ms`.
  */
-function changeTheLastCheck(head: bigint): { changed: bigint[] } {
+function changeTheLastCheck(head: bigint, holdNext = false): { changed: bigint[]; nextAsked(ms: number): Promise<boolean>; release(): void } {
   const changed: bigint[] = [];
   let deepSeen = false;
+  let held: { arrived: Promise<void>; release(): void } | null = null;
   stack.proxy.rule('eth_getBlockByNumber', {
     kind: 'rewriteResult',
     result: (p, result) => {
@@ -74,12 +77,26 @@ function changeTheLastCheck(head: bigint): { changed: bigint[] } {
       if (n + 260n < head) deepSeen = true;
       else if (deepSeen && changed.length === 0 && n + 10n > head) {
         changed.push(n);
+        if (holdNext) held = stack.proxy.hold('eth_getBlockByNumber', (q) => q[0] === 'finalized');
         return { ...(result as Record<string, unknown>), hash: `0x${'cd'.repeat(32)}` };
       }
       return result;
     },
   });
-  return { changed };
+  return {
+    changed,
+    async nextAsked(ms: number): Promise<boolean> {
+      const h = held as { arrived: Promise<void> } | null;
+      if (h === null) return false;
+      let bound: ReturnType<typeof setTimeout> | undefined;
+      const arrived = await Promise.race([h.arrived.then(() => true), new Promise<boolean>((r) => (bound = setTimeout(() => r(false), ms)))]);
+      clearTimeout(bound);
+      return arrived;
+    },
+    release(): void {
+      (held as { release(): void } | null)?.release();
+    },
+  };
 }
 
 test("the nonce proof's last check of F fails: after its deep reads, F's own height answers another block; the proof is set aside, with no intent, no signature and no watermark raised from it; the lane reads again at the next check, and the bet fills once inside its life", async () => {
@@ -136,18 +153,18 @@ test("a ran Cross's last check of F fails: its receipt more than 256 blocks belo
   await stack.rig.rpc('anvil_mine', ['0x12c']);
   const head = await headNow();
   const from = stack.proxy.counted.length;
-  const rule = changeTheLastCheck(head);
-  let held: { arrived: Promise<void>; release(): void } | null = null;
+  const rule = changeTheLastCheck(head, true);
   try {
     stack.proxy.setFinal(null);
     stack.proxy.finalFollows(1n);
     await until(stack, async () => rule.changed.length, (n) => n === 1, 60_000, "F's own height answered another block");
-    // The next look's final block held as it arrives: the look whose check failed has ended by then.
-    const ruleNow = stack.proxy;
-    held = ruleNow.hold('eth_getBlockByNumber', (p) => p[0] === 'finalized');
-    await held.arrived;
+    // The next look's final block, held as it arrives by the hold the change itself armed, waited for 60 seconds at
+    // most: the look whose check failed has ended by then. A look that wrote the Cross final asks for no next one, and
+    // is caught by the line after the wait.
+    const arrived = await rule.nextAsked(60_000);
     const c = await crossOf(pool, bet);
     assert.ok(!['confirmed', 'reverted'].includes(String(c?.state)), `nothing final from the look whose check failed: ${JSON.stringify(c)}`);
+    assert.ok(arrived, 'the next look asked for its final block within 60 seconds');
     assert.ok(stack.courier.lines.some((l) => /is set aside before anything it found is written \(the final block's own height, read again, holds another block\)/.test(l)), stack.courier.lines.slice(-6).join(' | '));
     // The last check came after the look's every read of the chain: its receipt's header by number, and the receipt's block by hash.
     const seen = stack.proxy.counted.slice(from);
@@ -156,7 +173,7 @@ test("a ran Cross's last check of F fails: its receipt more than 256 blocks belo
     assert.ok(seen.some((x) => numbered(x) === receipt), "the receipt's header read by number");
     assert.ok(blockTime >= 0 && checkAt > blockTime, `the last check after the receipt's block time was read: ${JSON.stringify(seen.map((x) => `${x.method} ${String(x.params?.[0]).slice(0, 12)}`))}`);
   } finally {
-    held?.release();
+    rule.release();
     stack.proxy.rule('eth_getBlockByNumber', null);
     stack.proxy.setFinal(null);
     stack.proxy.finalFollows(1n);

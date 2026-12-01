@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import pg from 'pg';
 import { closeEach } from './support/close';
-import { ancestryOf, at1912, balance, clockFrom, earlierOf, filledOnce, funded, heldAfterQuiet, instant, laneOf, oneCent, quietStep, quote, reconciled, said, type Earlier } from './support/quiet';
+import { ancestryOf, at1912, balance, clockFrom, earlierOf, filledOnce, funded, heldAfterQuiet, instant, laneOf, oneCent, oneCentToTheRoundEnd, quietStep, quote, reconciled, said, type Earlier } from './support/quiet';
 import { startStack, type Stack } from './support/stack';
 
 // The first bet after a quiet hour, on the rig, with its controls (the chain's schedule and the clock are declared in
@@ -49,7 +49,8 @@ test("a short gap: ten blocks after the last bet, its anchor and its receipt ins
   const makerBefore = await balance(stack, M.address);
   await quote(stack, M, game);
   await clockFrom(stack);
-  const sent = await oneCent(stack, pool, B, game);
+  // Followed to its round's end: the quiet hour's step, the next case, counts what the courier does next.
+  const sent = await oneCentToTheRoundEnd(stack, pool, B, game);
   filledOnce(sent, (await balance(stack, M.address)) - makerBefore);
   const a = ancestryOf(sent);
   assert.deepEqual({ deep: a.deep.length, atF: a.atF }, { deep: 0, atF: 0 }, JSON.stringify({ deep: a.deep.map(String), other: a.other.map(String) }));

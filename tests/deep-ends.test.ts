@@ -35,6 +35,15 @@ before(async () => {
 after(() => closeEach(() => pool?.end(), () => stack?.close()));
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * One whole look of the settler's after this point: the final block asked for twice since, so that the look which
+ * began after it has ended, whatever it wrote, before the case asserts what it did not do.
+ */
+async function aWholeLook(what: string): Promise<void> {
+  const from = stack.proxy.counted.length;
+  await until(stack, async () => stack.proxy.counted.slice(from).filter((c) => c.method === 'eth_getBlockByNumber' && c.params?.[0] === 'finalized').length, (n) => n >= 2, 90_000, `${what}: one whole look`);
+}
 const hooks = () => stack.courier.hooks as HookControl;
 const headNow = async () => BigInt((await stack.rig.rpc('eth_blockNumber', [])) as string);
 const key = () => stack.rig.accounts.sender.address.toLowerCase();
@@ -318,7 +327,7 @@ test("the search for what took the newer Cross's nonce, its blocks more than 256
   try {
     followFinal();
     await until(stack, async () => stack.courier.lines.slice(linesBefore).some((l) => /no recorded height at which the nonce was unused/.test(l)), (v) => v, 60_000, 'the search without its lower anchor');
-    await sleep(4_000);
+    await aWholeLook('without its lower anchor');
     await still('without its lower anchor');
     assert.equal(hooks().signed.length, before.signed, 'nothing signed');
   } finally {
@@ -372,13 +381,13 @@ test("a transaction of the key the records do not hold, at the nonce of the cour
     // The clock stopped: the key's own transaction at that nonce, outside the courier, waits in the pool.
     await stack.rig.rpc('evm_setIntervalMining', [0]);
     outside = (await stack.rig.rpc('eth_sendTransaction', [{ from: stack.rig.accounts.sender.address, to: stack.rig.accounts.sender.address, value: '0x0', nonce: `0x${BigInt(sent?.nonce as string).toString(16)}`, maxFeePerGas: '0x174876e800', maxPriorityFeePerGas: '0x174876e800' }])) as Hex;
-    await sleep(6_000);
+    await aWholeLook("the key's own transaction in the pool");
     assert.equal(await stack.rig.rpc('eth_getTransactionReceipt', [outside]), null, 'in the pool, not mined');
     assert.equal((await crossOf(pool, bet))?.state, 'sent', 'a transaction in the pool at its nonce ends nothing');
     // Mined above the held final block: the key's count at the head moves, and that alone ends nothing.
     await stack.rig.rpc('anvil_mine', ['0x1']);
     assert.notEqual(await stack.rig.rpc('eth_getTransactionReceipt', [outside]), null, 'mined');
-    await sleep(6_000);
+    await aWholeLook('mined above the held final block');
     assert.equal((await crossOf(pool, bet))?.state, 'sent', 'mined above the final block, it ends nothing');
     assert.equal((await lane()).shut_line, null, 'and shuts nothing');
   } finally {

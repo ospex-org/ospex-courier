@@ -213,8 +213,8 @@ test("the gate's commit acknowledged to nobody, the row standing, the bet's proo
   const bet = await betOn(m.B, m.game);
   await within(cut, 60_000, "the gate's commit");
   assert.ok(readByNumber(from).includes(anchor.number), "the proof read the watermark's anchor by number");
-  // The commit stands, and the life that made it never heard so: it hands nothing on.
-  await sleep(2_000);
+  // The commit stands, and the life that made it never heard so: it reads the gate back, and hands nothing on.
+  await until(stack, async () => stack.courier.lines.some((l) => /the gate's commit was not acknowledged and reads back as handing off; nothing is handed over/.test(l)), (v) => v, 60_000, 'the life that wrote the gate reads it back');
   const standing = await row(bet);
   assert.deepEqual([standing?.state, standing?.hand_offs], ['handing off', 1], `the gate committed: ${JSON.stringify(standing)}`);
   assert.equal(requestsOf(standing?.tx_hash), 0, 'nothing handed on by the life that wrote it');
@@ -261,11 +261,9 @@ for (const committed of [true, false]) {
     const c = await finalOf(stack, pool, bet);
     assert.equal(c.state, 'confirmed', JSON.stringify(c));
     const ended = (await row(bet)) as Row;
-    if (committed) {
-      await sleep(4_000);
-      const still = (await row(bet)) as Row;
-      assert.deepEqual({ outcomeAt: still.outcome_at?.toISOString(), recorded: still.recorded, F: still.final_block_number }, { outcomeAt: left?.outcome_at?.toISOString(), recorded: left?.recorded, F: left?.final_block_number }, 'the outcome as the killed life committed it, written once');
-    } else {
+    // Where the killed life committed the outcome, it is held to the record again below, once the new life has taken
+    // the next bet: the lane reserves a bet only after every open Cross is settled from the chain.
+    if (!committed) {
       const F = BigInt(String(ended.final_block_number));
       assert.ok(F - receipt > 256n, `its receipt more than 256 below F: ${receipt} and ${F}`);
       const read = readByNumber(from);
@@ -278,5 +276,9 @@ for (const committed of [true, false]) {
     const sent = await oneCent(stack, pool, n.B, n.game);
     assert.equal(sent.cross.state, 'confirmed', JSON.stringify(sent.cross));
     assert.deepEqual({ signed: sent.signed, handOffs: sent.handOffs }, { signed: 1, handOffs: 1 });
+    if (committed) {
+      const still = (await row(bet)) as Row;
+      assert.deepEqual({ outcomeAt: still.outcome_at?.toISOString(), recorded: still.recorded, F: still.final_block_number }, { outcomeAt: left?.outcome_at?.toISOString(), recorded: left?.recorded, F: left?.final_block_number }, 'the outcome as the killed life committed it, written once');
+    }
   });
 }

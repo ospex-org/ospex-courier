@@ -319,6 +319,52 @@ export async function oneCent(stack: Stack, pool: pg.Pool, B: HDAccount, gameId:
   };
 }
 
+/** `p`, or a failure that names `what`, after `ms`. */
+async function within<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  let bound: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([p, new Promise<never>((_, reject) => (bound = setTimeout(() => reject(new Error(`${what}: not within ${ms} ms`)), ms)))]);
+  } finally {
+    clearTimeout(bound);
+  }
+}
+
+/**
+ * `oneCent`, followed to the end of the lane runner's round that carried the bet: for a case whose next step counts
+ * what the courier asks of the chain and sends its database. Once the bet's round has begun (the lane holds a bet), the
+ * runner's next empty reservation is armed: the round's own, after the bet's carry. After the outcome it is reached,
+ * let go and disarmed, as the idle hour's count in tests/lane.test.ts joins it: the empty reservation's COMMIT is
+ * answered before the runner holds there, and let go, the runner leaves its loop, so nothing of that round reaches the
+ * chain or the database once this returns.
+ */
+export async function oneCentToTheRoundEnd(stack: Stack, pool: pg.Pool, B: HDAccount, gameId: bigint, expiry?: bigint): Promise<Sent> {
+  const hooks = stack.courier.hooks as HookControl;
+  const heldBet = async () => (await pool.query<{ held_bet: string | null }>('SELECT held_bet FROM lanes WHERE sender = $1', [stack.rig.accounts.sender.address.toLowerCase()])).rows[0]?.held_bet ?? null;
+  assert.equal(await heldBet(), null, 'the lane holds no bet before this one');
+  let done = false;
+  const arming = (async () => {
+    while (!done) {
+      if ((await heldBet()) !== null) {
+        await hooks.arm('after-empty-reservation');
+        return true;
+      }
+      await sleep(20);
+    }
+    return false;
+  })();
+  let sent: Sent;
+  try {
+    sent = await oneCent(stack, pool, B, gameId, expiry);
+  } finally {
+    done = true;
+  }
+  assert.ok(await arming, "the runner's next empty reservation armed while the bet's round ran");
+  const end = await within(hooks.reached('after-empty-reservation'), 60_000, "the runner's empty reservation after the bet's outcome");
+  await hooks.go(end);
+  await hooks.disarm('after-empty-reservation');
+  return sent;
+}
+
 /** Holds a sent bet to the one-cent fill, to the unit: the coins, the key's gas, one signature and one hand-off. */
 export function filledOnce(s: Sent, makerDelta: bigint): void {
   assert.equal(s.cross.state, 'confirmed', JSON.stringify(s.cross));
@@ -388,8 +434,8 @@ export async function at1912(stack: Stack, pool: pg.Pool, first: number): Promis
 
 /**
  * The bet after a quiet spell held to what the method promises: filled once inside its life, the fill block before
- * 7:12:30; handed off once, by one request of its own bytes that arrived at the proxy after the post's request and no
- * later than the node's answer the records hold; its send checks read the earlier anchor's and the earlier receipt's
+ * 7:12:30; handed off once, by one request of its own bytes that arrived at the proxy after the post's request and
+ * before the proxy answered it, the records' own times in their order; its send checks read the earlier anchor's and the earlier receipt's
  * headers by number, once each, and the final block's own height once more; nothing read by hash but the new receipt's
  * own block; and no other header read below the window.
  */
@@ -397,14 +443,20 @@ export function heldAfterQuiet(r: { sent: Sent; target: bigint; makerDelta: bigi
   const { sent, target, ancestry } = r;
   filledOnce(sent, r.makerDelta);
   assert.equal(sent.handOff?.requestsOfItsBytes, 1, `one request at the proxy carried the Cross's own bytes: ${JSON.stringify(sent.handOff)}`);
-  // The three times on one wall clock, each where it was taken: the post's HTTP request's start, the hand-off's arrival
-  // at the proxy, and the node's answer as the records hold it.
+  // Each clock held to itself. On the test's own clock, each time where it was taken: the post's HTTP request's start,
+  // the hand-off's arrival at the proxy, and the proxy's answer to it. On the database's clock: the records' own times,
+  // the intent, the signature, the gate and the node's answer, in that order.
   const requestAt = Date.parse(String(sent.handOff?.requestAt));
   const arrivedAt = Date.parse(String(sent.handOff?.arrivedAt));
-  const answeredAt = sent.cross.answered_at === null ? Number.NaN : sent.cross.answered_at.getTime();
+  const proxyAnsweredAt = sent.handOff === null || sent.handOff.answeredAt === null ? Number.NaN : Date.parse(sent.handOff.answeredAt);
   assert.ok(
-    requestAt <= arrivedAt && arrivedAt <= answeredAt,
-    `the hand-off arrived after the post's HTTP request began and no later than the answer the records hold: ${JSON.stringify({ handOff: sent.handOff, answeredAt: sent.cross.answered_at, wall: sent.wall })}`,
+    requestAt <= arrivedAt && arrivedAt <= proxyAnsweredAt,
+    `the hand-off arrived after the post's HTTP request began, and before the proxy answered it: ${JSON.stringify({ handOff: sent.handOff, wall: sent.wall })}`,
+  );
+  const recorded = [sent.cross.intent_at, sent.cross.signed_at, sent.cross.gate_at, sent.cross.answered_at].map((d) => (d === null ? Number.NaN : d.getTime()));
+  assert.ok(
+    recorded.every((t, i) => i === 0 || (recorded[i - 1] as number) <= t),
+    `the records' own times in their order, the intent, the signature, the gate and the node's answer: ${JSON.stringify({ intentAt: sent.cross.intent_at, signedAt: sent.cross.signed_at, gateAt: sent.cross.gate_at, answeredAt: sent.cross.answered_at })}`,
   );
   assert.ok(sent.chain.postedAt.time >= target && sent.chain.postedAt.time <= target + 2n, `posted at the block of 19:12:00, or the next: ${centralClock(sent.chain.postedAt.time)}`);
   assert.equal(sent.chain.expiry, target + 30n, 'good until 19:12:30');
@@ -528,7 +580,8 @@ export function quietSpellCases(prefix: string, what: string, total: number, ste
     const makerBefore = await balance(stack, M.address);
     await quote(stack, M, game);
     await clockFrom(stack);
-    const sent = await oneCent(stack, pool, B, game);
+    // Followed to its round's end: the spell's first step counts what the courier does next.
+    const sent = await oneCentToTheRoundEnd(stack, pool, B, game);
     filledOnce(sent, (await balance(stack, M.address)) - makerBefore);
     earlier = await earlierOf(stack, pool, sent.bet);
     assert.ok(earlier.anchor.number < earlier.receipt.number, 'the anchor below the receipt');

@@ -91,6 +91,14 @@ async function betDone(bet: string, ms = 120_000): Promise<{ bet: string | null;
   );
 }
 
+/** Whether `p` resolved within `ms`. */
+async function inTime(p: Promise<void>, ms: number): Promise<boolean> {
+  let bound: ReturnType<typeof setTimeout> | undefined;
+  const arrived = await Promise.race([p.then(() => true), new Promise<boolean>((r) => (bound = setTimeout(() => r(false), ms)))]);
+  clearTimeout(bound);
+  return arrived;
+}
+
 /**
  * The last check of F held as it arrives: once a header more than 260 blocks below the head has been read by number,
  * the next header read by number within ten blocks of the head is held, once, until released. The height held is kept.
@@ -159,7 +167,7 @@ test("the watermark moved by another writer while the nonce proof's last check o
   let moved: { to: bigint; number: bigint; hash: Hex } | null = null;
   try {
     bet = await betOn(B, game);
-    await held.arrived;
+    assert.ok(await inTime(held.arrived, 60_000), 'the last check of F held in flight within 60 seconds');
     // Another writer's raise, as a proof of its own leaves it: the key's count, anchored at a block of the chain two
     // below the head, every nonce below that count explained by the records' receipts.
     const count = await countNow();

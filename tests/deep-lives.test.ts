@@ -93,6 +93,14 @@ async function earlierThenQuiet(): Promise<void> {
   await quietSpell();
 }
 
+/** Whether `p` resolved within `ms`. */
+async function inTime(p: Promise<void>, ms: number): Promise<boolean> {
+  let bound: ReturnType<typeof setTimeout> | undefined;
+  const arrived = await Promise.race([p.then(() => true), new Promise<boolean>((r) => (bound = setTimeout(() => r(false), ms)))]);
+  clearTimeout(bound);
+  return arrived;
+}
+
 /**
  * The last check of F held as it arrives: once a header more than 260 blocks below the head has been read by number,
  * the next header read by number within ten blocks of the head is held, once, until released. The height held is kept.
@@ -125,7 +133,7 @@ test("the process killed while the nonce proof's last check of F is in flight, a
   try {
     // Good for 30 seconds, the most the courier takes: the kill and the new life's start come inside the bet's life.
     bet = await betOn(B, game);
-    await held.arrived;
+    assert.ok(await inTime(held.arrived, 60_000), 'the last check of F held in flight within 60 seconds');
     assert.equal(await crossOf(pool, bet).then((c) => c?.state ?? null), null, 'no intent while the last check is in flight');
     assert.equal(signed(), before.signed, 'no signature');
     await killAndRestart();
@@ -159,7 +167,7 @@ test("the process killed while a ran Cross's look makes its last check of F, aft
   const held = holdTheLastCheck(head);
   try {
     followFinal();
-    await held.arrived;
+    assert.ok(await inTime(held.arrived, 60_000), 'the last check of F held in flight within 60 seconds');
     assert.ok(!['confirmed', 'reverted'].includes(String((await crossOf(pool, bet))?.state)), 'nothing final while the last check is in flight');
     await killAndRestart();
   } finally {
@@ -227,7 +235,10 @@ test("a rotation while the old key's Cross is open, with blocks deep: the final 
   const posted = await postOrder(k2.url, stack.rig, w.B, 'take', b, { 'x-forwarded-for': '198.18.249.250' });
   assert.equal(posted.status, 202, JSON.stringify(posted.body));
   const waiting = String(posted.body.orderHash).toLowerCase();
-  await new Promise((r) => setTimeout(r, 3_000));
+  // One whole look of the new key's courier at the old Cross after the post that woke its lane: the final block asked
+  // for twice since.
+  const asked = stack.proxy.counted.length;
+  await until(stack, async () => stack.proxy.counted.slice(asked).filter((c) => c.method === 'eth_getBlockByNumber' && c.params?.[0] === 'finalized').length, (n) => n >= 2, 90_000, 'one whole look at the old Cross after the post');
   assert.equal((await laneRow(K2.address))?.reservation ?? null, null, 'the new lane reserves nothing while the old Cross is open');
   assert.deepEqual({ s: signed() - before.signed, h: stack.proxy.count('eth_sendRawTransaction') - before.handOffs }, { s: 0, h: 0 });
   const from = stack.proxy.counted.length;

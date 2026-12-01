@@ -451,30 +451,37 @@ test("the receipt's header read by its number returned under another hash: the r
   const before = { stops: stops(), handOffs: handOffs() };
   const d = await deepReceipt();
   let served = 0;
+  // The next look's final block, held as it arrives by a hold armed inside the answer that serves the other hash: the
+  // look that met it has ended before that read is made.
+  let next: { arrived: Promise<void>; release(): void } | null = null;
   stack.proxy.rule('eth_getBlockByNumber', {
     kind: 'rewriteResult',
     result: (p, result) => {
       if (served > 0 || result === null || !atReceipt(d, p)) return result;
       served++;
+      next = stack.proxy.hold('eth_getBlockByNumber', (q) => q[0] === 'finalized');
       return { ...(result as Record<string, unknown>), hash: `0x${'ab'.repeat(32)}` };
     },
   });
-  let next: { arrived: Promise<void>; release(): void } | null = null;
   try {
     stack.proxy.setFinal(null);
     stack.proxy.finalFollows(1n);
     await until(async () => served, (n) => n === 1, 60_000, 'the header under another hash served');
-    // The next look's final block held as it arrives: the look that met the other hash has ended by then.
-    next = stack.proxy.hold('eth_getBlockByNumber', (p) => p[0] === 'finalized');
-    await next.arrived;
+    // Waited for 60 seconds at most. A look that wrote the Cross final asks for no next one, and is caught by the line
+    // after the wait.
+    const held = next as { arrived: Promise<void> } | null;
+    let bound: ReturnType<typeof setTimeout> | undefined;
+    const arrived = held === null ? false : await Promise.race([held.arrived.then(() => true), new Promise<boolean>((r) => (bound = setTimeout(() => r(false), 60_000)))]);
+    clearTimeout(bound);
     const r = await row(d.bet);
     assert.ok(!FINAL.includes(String(r?.state)), `nothing final from the look that met the other hash: ${JSON.stringify(r)}`);
+    assert.ok(arrived, 'the next look asked for its final block within 60 seconds');
     assert.equal(stops(), before.stops, 'the process does not stop');
     const orphaned = await pool.query<{ facts: Record<string, unknown> }>(`SELECT facts FROM events WHERE bet_hash = $1 AND reason = 'RECEIPT_ORPHANED' ORDER BY number`, [d.bet.toLowerCase()]);
     assert.equal(orphaned.rows.length, 1, "the receipt set aside as an orphan's, once");
     assert.equal(String((orphaned.rows[0]?.facts.orphan as { number?: string } | undefined)?.number), d.receiptBlock.toString(), "the orphan's line names the receipt's block");
   } finally {
-    next?.release();
+    (next as { release(): void } | null)?.release();
     stack.proxy.rule('eth_getBlockByNumber', null);
     stack.proxy.setFinal(null);
     stack.proxy.finalFollows(1n);
