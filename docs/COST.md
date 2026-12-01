@@ -372,6 +372,9 @@ deep-compatibility check grows with the number of required distinct heights, not
   with the watermark's anchor 257 blocks below the final block and the last bet's receipt inside the window, the next
   bet's send checks read 2 headers by number, the anchor's and the final block's own, none of them twice, and none by
   hash. This method accepts the coherent-provider/finalized-prefix assumption documented in the API and the plan.
+  These counts do not buy an independent finality proof. They assume the same coherent provider and finalized prefix
+  as the API. Misleading answers can pass the deep check and produce a false final outcome or watermark; the contract
+  still enforces the signed order, but another signature is another authorization.
 - **The earlier build's result, not a measurement of this design:** at `be80d9b`, the explicit parent walk after a
   300-block quiet spell caused the next bet's send checks to read 304 headers by hash; the following bet read none,
   after the watermark advanced. At an illustrative two-second interval, the old algorithm needs about 1,800 ancestry

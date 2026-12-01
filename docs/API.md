@@ -181,11 +181,17 @@ an attempt already begun: one that had not reached the gate is closed `not sent`
 from the chain before the lane takes anything else.
 
 **The outcome, from the chain alone.** The courier reads the final block, F, and from then on names it by its hash.
-A receipt counts only when its block hash, not just its height, passes the final-chain compatibility check. At F
-compare hashes directly; up to 256 blocks below F use blockhash at F's hash; deeper blocks use the canonical header at
-that height followed by a check of F's original height and hash. The deep case trusts the provider, including its
-separate backends, to report one coherent finalized history. It does not independently verify consensus or establish
-the explicit parent connection. An unavailable or inconsistent comparison produces no final outcome. A receipt above
+A receipt counts only when its block hash, not just its height, passes the final-chain compatibility check. The
+courier does not verify consensus. At F it compares hashes; within 256 blocks it uses blockhash at F; deeper down it
+compares the canonical header returned at the old height, then checks F's original height and hash after the
+decision's evidence. The deep check relies on the provider, including separate backends, reporting one coherent
+finalized prefix. An outcome is not written unless the comparisons it needs have succeeded. If the decision's final
+check of F fails or is unavailable, none of its staged writes commits. If the provider supplies a mutually misleading
+history that passes those checks, the courier can nevertheless record a confirmed or reverted outcome, another final
+outcome, or a nonce watermark that is not on the real finalized chain. That can misstate the account's record, waste
+the courier's POL or time, and mislead later decisions. It does not bypass the contracts' enforcement of each signed
+order; each newly signed bet is a separate authorization. The rule below still requires the old order's expiry or
+cancellation and total filled at the same compatible final block before advising another bet. A receipt above
 F is `pending`; one at or under F on F's chain is `confirmed` or `reverted`; a transaction in no block, at a final
 block whose time is at or past the bet's expiry, is `expired unmined`; one whose place in the key's line another
 transaction took, in a final block, is `replaced`. No timer closes a Cross, and no wait running out does. For every
