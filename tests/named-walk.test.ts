@@ -225,7 +225,7 @@ test("the Cross's own header read by its number returned under another hash, the
 let nextAddress = 0;
 const from = () => {
   const n = nextAddress++;
-  return { 'x-forwarded-for': `198.20.${1 + Math.floor(n / 250)}.${1 + (n % 250)}` };
+  return { 'x-forwarded-for': `198.19.${1 + Math.floor(n / 250)}.${1 + (n % 250)}` };
 };
 
 test("the uncertain phase after a quiet spell, as the bettor, the status and the maker read it: the Cross the node answered with a named error after the chain took it, its block more than 256 below the final block and the chain's clock past the bet's expiry, its own header there missing on both of the reader's attempts at its number, look after look: the bettor's record stays unknown, its sentence whole and its next step not to sign another bet yet, and never to sign again; the status's open Cross reads unknown, with its transaction and nonce; the maker's stop of the quote names the same possible hand-off, uncertain, and the same again; the header given, the Cross is confirmed from its receipt, its record says what filled and what did not, and a stop names no hand-off", async () => {
