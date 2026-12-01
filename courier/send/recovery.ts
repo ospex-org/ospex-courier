@@ -6,7 +6,7 @@ import type { BettingSet } from '../chain/set';
 import { ChainUnreachable, type ChainReader } from '../chain/snapshot';
 import { orderHash, type OrderFields } from '../orders/order';
 import { crossesOfKey, crossRow, freeLaneOf, legsOf, writeActionOnce, writeFinal, type CrossRow } from '../records/crosses';
-import { lockLane, raiseWatermark, readLane } from '../records/lanes';
+import { lockLane, raiseWatermark, readLane, type LaneRow } from '../records/lanes';
 import type { OrderRow } from '../records/orders';
 import type { Store } from '../records/store';
 import { decisionAt, filledAtF, onFinalChain, stillFinal, type Decision, type Named } from './chain';
@@ -25,9 +25,12 @@ import { ranWrite } from './settle';
 // past its bet's own expiry, its total filled read at that same F; its
 // transaction hash stays absent and its hand-offs as they were. Missing
 // evidence leaves it unresolved, and says what is missing. The reconciliation
-// at one F is one decision: where it read a block's header by number, F's own
-// height is read again before each thing it writes, and another block there,
-// or that read unavailable, leaves it unresolved with nothing more written.
+// at one F is one decision. It writes nothing while it reads: each write is
+// staged. After its last read of the chain, where it read a block's header by
+// number, F's own height is read once more. Only where that still holds F do
+// the staged writes commit, all in one transaction under the lane's owner.
+// Another block there, or that read unavailable, leaves it unresolved with
+// nothing of the pass written.
 
 export interface RecoveryDeps {
   store: Store;
@@ -44,6 +47,15 @@ export type Reconciled = { done: true } | { done: false; missing: string };
 
 /** What recovery says where its last check of F does not hold: F's own height holds another block now. */
 const F_CHANGED = "the final block's own height, read again, holds another block";
+
+const failedTwice = (err: ChainUnreachable) => `a read at the final block failed twice (${err.failure.method ?? 'a read'})`;
+
+/** One write of the pass, staged until the pass's last check of F, and made inside the pass's one transaction. */
+interface Staged {
+  write(client: pg.PoolClient): Promise<void>;
+  /** Told, once that transaction has ended, whether it ran under this process's owner. */
+  after?(mine: boolean): void;
+}
 
 const s = (n: bigint) => n.toString();
 const finalNamed = (F: Header) => ({ number: s(F.number), hash: F.hash, time: s(F.timestamp) });
@@ -117,110 +129,144 @@ export async function reconcileRestored(deps: RecoveryDeps, key: Address, restor
     throw err;
   }
   const decision = decisionAt(F);
+  const staged: Staged[] = [];
+  let ended: Reconciled;
   try {
-    const crosses = await crossesOfKey(deps.store.lane, key, lane.watermark.to);
-    const toShow = blocksToShow(F, lane.watermark, crosses);
-    const shown = toShow.length === 0 ? [] : await onFinalChain(deps.chain, deps.rpc, decision, toShow);
-    const onF = new Map(toShow.map((b, i) => [b.hash.toLowerCase(), shown[i]]));
-    if (lane.watermark.anchor !== null && (F.number < lane.watermark.anchor.number || onF.get(lane.watermark.anchor.hash.toLowerCase()) !== true)) {
-      return { done: false, missing: "a final block compatible with the lane's watermark" };
+    ended = await passAt(deps, key, restoreLine, lane, decision, (w) => staged.push(w));
+  } catch (err) {
+    if (!(err instanceof ChainUnreachable)) throw err;
+    ended = { done: false, missing: failedTwice(err) };
+  }
+  return publish(deps, key, decision, staged, ended);
+}
+
+/**
+ * The pass's one last check of F, after its last read of the chain: where F's own height still holds F, every staged
+ * write commits in one transaction under the lane's owner. Where it holds another block, or that read fails twice, none
+ * does, and the pass is unresolved.
+ */
+async function publish(deps: RecoveryDeps, key: Address, decision: Decision, staged: readonly Staged[], ended: Reconciled): Promise<Reconciled> {
+  if (staged.length === 0) return ended;
+  try {
+    if (!(await stillFinal(deps.chain, deps.rpc, decision))) return { done: false, missing: F_CHANGED };
+  } catch (err) {
+    if (err instanceof ChainUnreachable) return { done: false, missing: failedTwice(err) };
+    throw err;
+  }
+  const mine = await owned(deps, key, async (client) => {
+    for (const w of staged) await w.write(client);
+  });
+  for (const w of staged) w.after?.(mine);
+  return ended;
+}
+
+/** The pass's reads at one F, each write it finds staged with `stage` and none made: what it ends with. */
+async function passAt(deps: RecoveryDeps, key: Address, restoreLine: number, lane: LaneRow, decision: Decision, stage: (w: Staged) => void): Promise<Reconciled> {
+  const F = decision.F;
+  const crosses = await crossesOfKey(deps.store.lane, key, lane.watermark.to);
+  const toShow = blocksToShow(F, lane.watermark, crosses);
+  const shown = toShow.length === 0 ? [] : await onFinalChain(deps.chain, deps.rpc, decision, toShow);
+  const onF = new Map(toShow.map((b, i) => [b.hash.toLowerCase(), shown[i]]));
+  if (lane.watermark.anchor !== null && (F.number < lane.watermark.anchor.number || onF.get(lane.watermark.anchor.hash.toLowerCase()) !== true)) {
+    return { done: false, missing: "a final block compatible with the lane's watermark" };
+  }
+  const count = await deps.chain.ask(F, () => transactionCountAt(deps.rpc, key, byHash(F.hash)));
+  const byTx = new Map(crosses.filter((c) => c.txHash !== null).map((c) => [(c.txHash as Hex).toLowerCase(), c]));
+  const explained = new Set<bigint>();
+  for (const c of crosses) {
+    const b = explainingBlock(c);
+    if (b !== null && c.nonce !== null && b.number <= F.number && onF.get(b.hash.toLowerCase()) === true) explained.add(c.nonce);
+  }
+  const open = lane.openCross === null ? null : await crossRow(deps.store.lane, lane.openCross);
+  let intent: CrossRow | null = open !== null && open.state === 'intent' ? open : null;
+  for (let n = lane.watermark.to; n < count; n++) {
+    if (explained.has(n)) continue;
+    const found = await searchNonce({ chain: deps.chain, rpc: deps.rpc, set: deps.set, key }, decision, n, lane.watermark.anchor);
+    if ('missing' in found) return { done: false, missing: `nonce ${n}: ${found.missing}` };
+    const ours = byTx.get(found.found.hash.toLowerCase());
+    if (ours !== undefined) continue; // A retained signed row: settled by its own hash.
+    const tx = await deps.chain.ask(F, () => transactionOf(deps.rpc, found.found.hash));
+    if (tx === null) return { done: false, missing: `nonce ${n}: the transaction the search found could not be read` };
+    const taking = tx.to !== null && tx.to.toLowerCase() === deps.set.relay.toLowerCase() ? takingOf(deps.set, tx.input) : null;
+    if (intent !== null && taking !== null && taking === intent.betHash.toLowerCase()) {
+      const closed = await closeIntentFound(deps, key, intent, decision, n, count, found.found, tx, stage);
+      if (closed === 'unresolved') return { done: false, missing: `nonce ${n}: the found transaction's outcome could not be read whole` };
+      intent = null;
+      continue;
     }
-    const count = await deps.chain.ask(F, () => transactionCountAt(deps.rpc, key, byHash(F.hash)));
-    const byTx = new Map(crosses.filter((c) => c.txHash !== null).map((c) => [(c.txHash as Hex).toLowerCase(), c]));
-    const explained = new Set<bigint>();
-    for (const c of crosses) {
-      const b = explainingBlock(c);
-      if (b !== null && c.nonce !== null && b.number <= F.number && onF.get(b.hash.toLowerCase()) === true) explained.add(c.nonce);
+    // A transaction with no retained Cross: appended to the restore's incident, once for each transaction. Where it
+    // carries a retained bet, the chain's outcome and the bet's total filled at F go with it.
+    let outcome: Record<string, unknown> = {};
+    if (taking !== null && (await deps.store.orders.get(taking, deps.store.lane)) !== null) {
+      const receipt = await deps.chain.ask(F, () => receiptOf(deps.rpc, found.found.hash));
+      const total = (await filledAtF(deps.chain, deps.set, F, [taking])).get(taking);
+      outcome = { retainedBet: true, outcome: receipt === null ? null : receipt.status, betFilled: total === undefined ? null : s(total) };
     }
-    const open = lane.openCross === null ? null : await crossRow(deps.store.lane, lane.openCross);
-    let intent: CrossRow | null = open !== null && open.state === 'intent' ? open : null;
-    for (let n = lane.watermark.to; n < count; n++) {
-      if (explained.has(n)) continue;
-      const found = await searchNonce({ chain: deps.chain, rpc: deps.rpc, set: deps.set, key }, decision, n, lane.watermark.anchor);
-      if ('missing' in found) return { done: false, missing: `nonce ${n}: ${found.missing}` };
-      const ours = byTx.get(found.found.hash.toLowerCase());
-      if (ours !== undefined) continue; // A retained signed row: settled by its own hash.
-      const tx = await deps.chain.ask(F, () => transactionOf(deps.rpc, found.found.hash));
-      if (tx === null) return { done: false, missing: `nonce ${n}: the transaction the search found could not be read` };
-      const taking = tx.to !== null && tx.to.toLowerCase() === deps.set.relay.toLowerCase() ? takingOf(deps.set, tx.input) : null;
-      if (intent !== null && taking !== null && taking === intent.betHash.toLowerCase()) {
-        const closed = await closeIntentFound(deps, key, intent, decision, n, count, found.found, tx);
-        if (closed === 'changed') return { done: false, missing: `nonce ${n}: ${F_CHANGED}` };
-        if (closed === 'unresolved') return { done: false, missing: `nonce ${n}: the found transaction's outcome could not be read whole` };
-        intent = null;
-        continue;
-      }
-      // A transaction with no retained Cross: appended to the restore's incident, once for each transaction. Where it
-      // carries a retained bet, the chain's outcome and the bet's total filled at F go with it.
-      let outcome: Record<string, unknown> = {};
-      if (taking !== null && (await deps.store.orders.get(taking, deps.store.lane)) !== null) {
-        const receipt = await deps.chain.ask(F, () => receiptOf(deps.rpc, found.found.hash));
-        const total = (await filledAtF(deps.chain, deps.set, F, [taking])).get(taking);
-        outcome = { retainedBet: true, outcome: receipt === null ? null : receipt.status, betFilled: total === undefined ? null : s(total) };
-      }
-      if (!(await stillFinal(deps.chain, deps.rpc, decision))) return { done: false, missing: `nonce ${n}: ${F_CHANGED}` };
-      await owned(deps, key, async (client) => {
-        const { rowCount } = await client.query(`SELECT 1 FROM events WHERE kind = 'incident' AND reason = 'RESTORE_UNASSOCIATED' AND facts->>'txHash' = $1`, [found.found.hash.toLowerCase()]);
+    const block = found.found.block;
+    const txHash = found.found.hash;
+    stage({
+      write: async (client) => {
+        const { rowCount } = await client.query(`SELECT 1 FROM events WHERE kind = 'incident' AND reason = 'RESTORE_UNASSOCIATED' AND facts->>'txHash' = $1`, [txHash.toLowerCase()]);
         if ((rowCount ?? 0) > 0) return;
         await lineOn(deps, client, null, 'incident', 'RESTORE_UNASSOCIATED', {
           restoreLine,
           lane: key.toLowerCase(),
           nonce: s(n),
-          txHash: found.found.hash,
-          block: { number: s(found.found.block.number), hash: found.found.block.hash },
+          txHash,
+          block: { number: s(block.number), hash: block.hash },
           carries: taking,
           ...outcome,
           final: finalNamed(F),
         });
-      });
-    }
-    // Every nonce below the count at F explained: the watermark rises to it, anchored at F.
-    if (count > lane.watermark.to || lane.watermark.anchor === null) {
-      if (!(await stillFinal(deps.chain, deps.rpc, decision))) return { done: false, missing: F_CHANGED };
-      await owned(deps, key, async (client) => {
+      },
+    });
+  }
+  // Every nonce below the count at F explained: the watermark rises to it, anchored at F.
+  if (count > lane.watermark.to || lane.watermark.anchor === null) {
+    stage({
+      write: async (client) => {
         await raiseWatermark(client, key, lane.watermark, { to: count, anchor: { number: F.number, hash: F.hash } });
-      });
-    }
-    if (intent === null) return { done: true };
-    // The retained intent, with no transaction found for it by the complete search: expired unmined only at or past its bet's own expiry.
-    const bet = await deps.store.orders.get(intent.betHash, deps.store.lane);
-    if (bet === null) throw new Error('a retained intent has no bet');
-    if (F.timestamp < bet.order.expiry) return { done: false, missing: 'the retained intent\'s bet has not expired at the final block' };
-    const filled = (await filledAtF(deps.chain, deps.set, F, [intent.betHash])).get(intent.betHash.toLowerCase());
-    if (filled === undefined) return { done: false, missing: "the bet's total filled at the final block" };
-    if (!(await stillFinal(deps.chain, deps.rpc, decision))) return { done: false, missing: F_CHANGED };
-    const intentRow = intent;
-    await owned(deps, key, async (client) => {
+      },
+    });
+  }
+  if (intent === null) return { done: true };
+  // The retained intent, with no transaction found for it by the complete search: expired unmined only at or past its bet's own expiry.
+  const bet = await deps.store.orders.get(intent.betHash, deps.store.lane);
+  if (bet === null) throw new Error('a retained intent has no bet');
+  if (F.timestamp < bet.order.expiry) return { done: false, missing: 'the retained intent\'s bet has not expired at the final block' };
+  const filled = (await filledAtF(deps.chain, deps.set, F, [intent.betHash])).get(intent.betHash.toLowerCase());
+  if (filled === undefined) return { done: false, missing: "the bet's total filled at the final block" };
+  const intentRow = intent;
+  stage({
+    write: async (client) => {
       const wrote = await writeFinal(client, intentRow.betHash, { state: 'expired unmined', final: { number: F.number, hash: F.hash }, recorded: { betFilled: s(filled), final: finalNamed(F), expiry: s(bet.order.expiry), restored: 'intent', restoreLine } }, 'intent');
       if (!wrote) return;
       await lineOn(deps, client, bet, 'cross expired unmined', 'EXPIRED_UNMINED', { restored: 'intent', final: finalNamed(F), expiry: s(bet.order.expiry), betFilled: s(filled), handOffs: intentRow.handOffs, txHash: null });
       await freeLaneOf(client, key, intentRow.betHash);
-    });
-    return { done: true };
-  } catch (err) {
-    if (err instanceof ChainUnreachable) return { done: false, missing: `a read at the final block failed twice (${err.failure.method ?? 'a read'})` };
-    throw err;
-  }
+    },
+  });
+  return { done: true };
 }
 
 /**
  * A retained intent whose transaction the search found at nonce n, in a block on F's chain: closed as the settling
  * closes any Cross, with the same checks at F, its record from the receipt, its quotes' marks at F and, for a revert,
  * the reason from one trace; the key, nonce and hash written with it. Under recovery's own guard: the hold stands,
- * and the intent's hand-offs stay as recorded. Inside the reconciliation's decision at F: its last check of F comes
- * after the trace and the receipt's block time, and 'changed' where it does not hold, with nothing written.
+ * and the intent's hand-offs stay as recorded. Inside the reconciliation's decision at F it only reads: its write, or an
+ * incident for evidence that conflicts, is staged with the pass's writes, for the pass's one last check of F.
  */
-async function closeIntentFound(deps: RecoveryDeps, key: Address, intent: CrossRow, decision: Decision, n: bigint, count: bigint, found: { hash: Hex; block: Named }, tx: TransactionSeen): Promise<'closed' | 'unresolved' | 'changed'> {
+async function closeIntentFound(deps: RecoveryDeps, key: Address, intent: CrossRow, decision: Decision, n: bigint, count: bigint, found: { hash: Hex; block: Named }, tx: TransactionSeen, stage: (w: Staged) => void): Promise<'closed' | 'unresolved'> {
   const F = decision.F;
   const bet = await deps.store.orders.get(intent.betHash, deps.store.lane);
   if (bet === null) throw new Error('a retained intent has no bet');
-  /** Evidence that conflicts with what the search found: an incident line with the reads judged, written once and only where F's own height still holds F; the intent stays unresolved. */
-  const conflicting = async (facts: Record<string, unknown>): Promise<'unresolved' | 'changed'> => {
-    if (!(await stillFinal(deps.chain, deps.rpc, decision))) return 'changed';
-    await owned(deps, key, async (client) => {
-      const { rowCount } = await client.query(`SELECT 1 FROM events WHERE kind = 'incident' AND reason = 'CHAIN_CONTRADICTS_RECORDS' AND bet_hash = $1`, [bet.hash.toLowerCase()]);
-      if ((rowCount ?? 0) > 0) return;
-      await lineOn(deps, client, bet, 'incident', 'CHAIN_CONTRADICTS_RECORDS', { lane: key, betHash: bet.hash, restored: 'intent', final: finalNamed(F), ...facts });
+  /** Evidence that conflicts with what the search found: an incident line with the reads judged, staged with the pass's writes and written once; the intent stays unresolved. */
+  const conflicting = (facts: Record<string, unknown>): 'unresolved' => {
+    stage({
+      write: async (client) => {
+        const { rowCount } = await client.query(`SELECT 1 FROM events WHERE kind = 'incident' AND reason = 'CHAIN_CONTRADICTS_RECORDS' AND bet_hash = $1`, [bet.hash.toLowerCase()]);
+        if ((rowCount ?? 0) > 0) return;
+        await lineOn(deps, client, bet, 'incident', 'CHAIN_CONTRADICTS_RECORDS', { lane: key, betHash: bet.hash, restored: 'intent', final: finalNamed(F), ...facts });
+      },
     });
     deps.log(`recovery: the evidence for a retained intent's found transaction conflicts (${String(facts.why)}); it stays unresolved`);
     return 'unresolved';
@@ -252,18 +298,22 @@ async function closeIntentFound(deps: RecoveryDeps, key: Address, intent: CrossR
   if (l.kind === 'contradiction') return conflicting(l.facts);
   if (l.kind !== 'ran') return 'unresolved';
   const w = await ranWrite(ranDeps, bet, asFound, legs, l);
-  if (!(await stillFinal(deps.chain, deps.rpc, decision))) return 'changed';
   // The association, the record, the legs, the marks and the line commit together, or none of them: under the lane's
-  // owner and the move from intent alone. A stale owner, or a Cross already moved, writes nothing.
+  // owner and the move from intent alone. A stale owner writes nothing of the pass; a Cross already moved writes
+  // nothing of this close, and the pass's other writes stand.
   let wrote = false;
-  const mine = await owned(deps, key, async (client) => {
-    wrote = await writeFinal(client, intent.betHash, { ...w.outcome, recorded: { ...w.outcome.recorded, restored: 'intent', foundBySearch: true }, associate: { sender: key, nonce: n, txHash: found.hash } }, 'intent');
-    if (!wrote) return;
-    if (w.marks.length > 0) await deps.store.orders.markEndedAtFinal(client, w.marks, { number: F.number, hash: F.hash });
-    await lineOn(deps, client, bet, w.line.kind, w.line.reason, { ...w.line.facts, restored: 'intent', handOffs: intent.handOffs });
-    await freeLaneOf(client, key, intent.betHash);
+  stage({
+    write: async (client) => {
+      wrote = await writeFinal(client, intent.betHash, { ...w.outcome, recorded: { ...w.outcome.recorded, restored: 'intent', foundBySearch: true }, associate: { sender: key, nonce: n, txHash: found.hash } }, 'intent');
+      if (!wrote) return;
+      if (w.marks.length > 0) await deps.store.orders.markEndedAtFinal(client, w.marks, { number: F.number, hash: F.hash });
+      await lineOn(deps, client, bet, w.line.kind, w.line.reason, { ...w.line.facts, restored: 'intent', handOffs: intent.handOffs });
+      await freeLaneOf(client, key, intent.betHash);
+    },
+    after: (mine) => {
+      if (!mine || !wrote) deps.log(`recovery: a retained intent's found transaction was not written by this process: ${mine ? 'its Cross had already moved from intent' : 'the lane is not this process\'s now'}`);
+    },
   });
-  if (!mine || !wrote) deps.log(`recovery: a retained intent's found transaction was not written by this process: ${mine ? 'its Cross had already moved from intent' : 'the lane is not this process\'s now'}`);
   return 'closed';
 }
 
