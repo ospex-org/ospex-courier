@@ -53,7 +53,7 @@ test('the courier read the set from the signpost and the status names every addr
   }
   assert.equal(set.chainId, '31337');
   assert.equal(set.entryId, rig.bettingEntryId.toString());
-  assert.equal(lower(set.commit ?? ''), '0xbaa1fc566cf13552d968fb738ccb8ca3d859666f');
+  assert.equal(lower(set.commit ?? ''), '0xe017cf330a2680afab82b65752611070d5c0bb25');
   const sender = body.sender as Record<string, string | null>;
   assert.equal(lower(sender.relay ?? ''), lower(rig.accounts.sender.address));
   assert.equal(lower(sender.key ?? ''), lower(rig.accounts.sender.address), "the key is COURIER_ADDRESS: an address, for which this build holds no key");
