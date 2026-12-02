@@ -97,6 +97,14 @@ test('on its clock the chain mines a block every two seconds with its pool open:
   try {
     const coin = clocked.abis.TestCoin as Abi;
     const transfer = (to: `0x${string}`) => encodeFunctionData({ abi: coin, functionName: 'transfer', args: [to, 1n] });
+    // The sends start just after a block of the chain's own clock, so that its next block is about two seconds off while
+    // they are made and the first one's receipt is read. Ten seconds at most: at that bound the case goes on, and a
+    // chain that mines a transaction at once fails at the assertion after the sends, by its name.
+    const head = BigInt((await clocked.rpc('eth_blockNumber', [])) as string);
+    for (const until = Date.now() + 10_000; Date.now() < until; ) {
+      if ((await clocked.rpc('eth_getBlockByNumber', [`0x${(head + 1n).toString(16)}`, false])) !== null) break;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
     // Two transactions of two accounts, the lower tip first.
     const low = await clocked.rpc('eth_sendRawTransaction', [await rawFrom(clocked, 2, clocked.addresses.coin, transfer(clocked.accounts.stranger.address), { gas: 100_000n, tip: 1_000_000_000n })]);
     const high = await clocked.rpc('eth_sendRawTransaction', [await rawFrom(clocked, 3, clocked.addresses.coin, transfer(clocked.accounts.stranger.address), { gas: 100_000n, tip: 5_000_000_000n })]);
