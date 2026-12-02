@@ -71,9 +71,10 @@ async function asked(method: string, ask: OversizeAsk, options: Parameters<typeo
 
 // ──────────────────────────── the cap ────────────────────────────
 
-test('the cap is 8,388,608 bytes, the provisional 8 MiB, until the node is measured', () => {
-  // The provisional number. The measured one replaces it, from the formula max(4 MiB, ceil(2 × M / 1 MiB) × 1 MiB).
-  assert.equal(ANSWER_CAP_BYTES, 8_388_608);
+test('the cap is 4,194,304 bytes, from the node\'s measurement: twice its largest answer, rounded up to a whole MiB, at least 4 MiB', () => {
+  // The measured number, by the formula max(4 MiB, ceil(2 × M / 1 MiB) × 1 MiB). M, the node's largest answer, is
+  // 1,495,418 bytes: a full block, at block 98319552. Twice M rounds up to 3 MiB, so the floor of 4 MiB governs.
+  assert.equal(ANSWER_CAP_BYTES, 4_194_304);
 });
 
 test('one byte over the cap is refused as oversized: plain with its length, chunked with none, gzip with its length, gzip chunked', async (t) => {
@@ -138,7 +139,7 @@ test('an oversized answer cancels its stream', async () => {
   assert.equal(await sent[0]?.whole, false, 'the connection closed before the whole body was sent');
 });
 
-// ──────────────────────────── the mark (Addition M) ────────────────────────────
+// ──────────────────────────── the mark ────────────────────────────
 
 const TEST_CAP = 1_000;
 
@@ -273,7 +274,8 @@ test("the hand-off's answer over the cap is unknown, kept with oversized, and th
   await w.quoteIn(market);
   const B = w.people().bettor;
   const made = await w.betOf(B, market);
-  // The node has the transaction first; then its answer, 9 MiB decoded, comes compressed, its true length under the cap.
+  // The node has the transaction first; then its answer, a MiB over the cap decoded, comes compressed, its true length
+  // under the cap.
   const rule = stack.proxy.oversize({ method: 'eth_sendRawTransaction', forward: true, times: 1, bytes: ANSWER_CAP_BYTES + 1_048_576, encoding: 'gzip', length: 'true' });
   let bet: Bet;
   let row: Awaited<ReturnType<typeof w.answered>>;

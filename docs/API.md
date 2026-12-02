@@ -200,7 +200,7 @@ one trace of the transaction, and an account is named only where that trace show
 runs the transaction again to guess.
 The trace names no block: the courier trusts its node to trace the transaction in the block its receipt names. To check a reason, trace the same transaction on another node.
 
-The courier reads at most 8,388,608 bytes of any one answer from its node, counted after decompression. A longer answer is refused as `oversized`. If a required read is blocked by the cap, reconciliation stays unresolved and the failure is reported. A hand-off's answer over the cap leaves the Cross unknown; it is never handed off again. It is reconciled from the chain when the required evidence can be read. An already handed-off transaction may still fill and spend gas while the courier waits.
+The courier reads at most 4,194,304 bytes of any one answer from its node, counted after decompression. A longer answer is refused as `oversized`. If a required read is blocked by the cap, reconciliation stays unresolved and the failure is reported. A hand-off's answer over the cap leaves the Cross unknown; it is never handed off again. It is reconciled from the chain when the required evidence can be read. An already handed-off transaction may still fill and spend gas while the courier waits.
 
 `GET /v1/orders/{hash}` for a bet:
 

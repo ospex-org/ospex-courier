@@ -91,7 +91,7 @@ function withheld(text: string): string {
  * Provisional: it is set from the node's measurement, by the formula max(4 MiB, 2 × the largest answer measured,
  * rounded up to a whole MiB).
  */
-export const ANSWER_CAP_BYTES = 8_388_608;
+export const ANSWER_CAP_BYTES = 4_194_304;
 
 /** The detail of an answer refused at the cap. */
 export function oversizedDetail(cap: number): string {

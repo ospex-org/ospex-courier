@@ -288,7 +288,7 @@ test('a complete synthetic record: its totals reconcile, its head is at or above
   assert.deepEqual(printedLines(r, PATH), [
     `measure:node: ${r.requests.total} requests to the node, 8 refused, 0 failed (at most 2200); the node's address is not printed`,
     'measure:node: the largest answer: 2914203 bytes, full block at block 79399800',
-    "measure:node: the cap from it: 6291456 bytes, twice the largest rounded up to a whole MiB, at least 4 MiB; this build's cap is 8388608: every answer fits",
+    "measure:node: the cap from it: 6291456 bytes, twice the largest rounded up to a whole MiB, at least 4 MiB; this build's cap is 4194304: every answer fits",
     'measure:node: a block every 2.01 s over 1,000 (least 1, most 4); the final block 2 to 5 blocks behind the head over 10 minutes',
     'measure:node: 300 tries, each at its own just-read latest hash: 300 answered for that block, 0 for another, 0 refused; a sample, not a proof',
     'measure:node: every required read answered; read only, so this does not show that the node takes a transaction',
@@ -320,7 +320,7 @@ test('an incomplete record names no largest answer and computes no cap, with M a
   assert.deepEqual(lines.slice(0, 3), [
     `measure:node: ${r.requests.total} requests to the node, 8 refused, 0 failed; stopped at the bound of 2200, so the record is incomplete; the node's address is not printed`,
     'measure:node: the largest answer is not established; required measurements are missing or censored; see the record',
-    "measure:node: no final cap was computed; this build's cap is 8388608; see the record",
+    "measure:node: no final cap was computed; this build's cap is 4194304; see the record",
   ]);
   assert.equal(lines[lines.length - 2], 'measure:node: readiness unresolved: stopped at the bound of 2200 requests; the record lists every item');
   assert.equal(exitCode(r), 1);
@@ -329,7 +329,7 @@ test('an incomplete record names no largest answer and computes no cap, with M a
 test("answers over this build's cap: the cap's line says how many do not fit", () => {
   const base = syntheticRecord();
   const r: MeasureRecord = { ...base, cap: { ...base.cap, over: [{ kind: 'full block', method: 'eth_getBlockByNumber', at: '79399800', bytes: 9_000_000 }, { kind: 'trace', method: 'debug_traceTransaction', at: '79399800', bytes: 8_400_000 }] } };
-  assert.equal(printedLines(r, PATH)[2], "measure:node: the cap from it: 6291456 bytes, twice the largest rounded up to a whole MiB, at least 4 MiB; this build's cap is 8388608: 2 answers do not fit; see the record");
+  assert.equal(printedLines(r, PATH)[2], "measure:node: the cap from it: 6291456 bytes, twice the largest rounded up to a whole MiB, at least 4 MiB; this build's cap is 4194304: 2 answers do not fit; see the record");
 });
 
 test('the lag line prints only for a complete 1,000-header interval and ten-minute sample, and the probe line only for all 300 tries: never a zero or a null in their place', () => {
