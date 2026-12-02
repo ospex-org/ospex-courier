@@ -663,6 +663,7 @@ All public, and each bounded: no read returns a list without a limit.
   tag; and the latest block's base fee and the tip the node suggests, which a Cross's fees are set from. While the
   node fails one the check needs, the door takes no order.
   `node.answers`: `capBytes`, the most bytes the courier reads of one answer from its node; `largestBytes` and `largestMethod`, the largest answer it has read since this process started, counted after decompression, and its method (`0` and `null` before the first); `oversized`, the count of answers refused as over the cap since the start.
+  `node.recheck`: `state` (`not needed`, `waiting`, `checking`, `passed` or `stopped`); `rechecks`, the count made since this process started; `nextAt`, when the next is due, or null; `openedAt`, when a passing recheck opened the gate, or null; and `last`, the last recheck's whole result, or null before the first.
 - `GET /v1/runs?after=&limit=`: the runs of the process, 100 to a page.
 - `GET /v1/book?gameId=[&after=scorer:lineTicks&limit=]`: the markets of a game that hold a live quote, 100 to a
   page, each side's count, at one block named by number, hash and time, with the final block beside it.
@@ -741,7 +742,7 @@ stops at: none is claimed.
 | `TOO_MANY_QUOTES` | 422 | the door | The account's sixteen on that side of that market. |
 | `ABOVE_CAP`, `EXPIRY_TOO_FAR` | 422 | the door, a bet | The stake above the cap; the expiry more than 30 seconds past the chain's time. |
 | `QUEUE_FULL` | 503 | the door, a bet | Two of the account's bets, or 32 in all, wait their turn. |
-| `NODE_UNUSABLE` | 503 | the door, any order | The node failed the check made at this process's start. |
+| `NODE_UNUSABLE` | 503 | the door, any order | No complete required check of the node has passed in this process; the courier checks it again by itself. |
 | `NOT_TAKING_BETS` | 503 | the door, a bet | This process does not own the lane, or has stopped taking bets. |
 | `BET_LAPSED`, `NO_DEPTH`, `ONLY_YOUR_OWN_QUOTES`, `NOT_ENOUGH_DEPTH`, `DEPTH_BEYOND_BOUND`, `CANNOT_PAY`, `COURIER_CANNOT_SEND`, `CROSS_WOULD_REVERT`, `CROSS_TOO_LARGE`, `COURIER_FAULT`, `STOPPED` | — | a bet's verdict (part 3a) | What the bet's check found. |
 | `CANCELLED`, `GRANT_GONE`, `BAD_SIGNATURE`, `AGENT_STAKE_ABOVE_CAP`, `LINE_NOT_IN_GRANT`, `FILLED`, `NOT_REGISTERED`, `ABOVE_CAP`, `UNKNOWN_GAME`, `NO_WRITTEN_START`, `REPORTERS_NOT_THE_PUBLISHED_LIST`, `GAME_ENDED`, `BETS_CLOSED` | — | also a bet's verdict (part 3a) | The door's code, found again at the check's block. |
