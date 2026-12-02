@@ -57,7 +57,7 @@ async function revertedCross(): Promise<Hex> {
   return hash;
 }
 
-/** How long the set-up waits for a transaction it sent to be mined: one deadline over every read and pause of the wait. */
+/** How long the set-up, or a case, waits for a transaction already sent to be mined: one deadline over every read and pause of the wait. */
 const MINED_WITHIN_MS = 30_000;
 
 /** The set-up's own failure: its transaction had no receipt by the deadline, or the chain's answer was not a receipt of it. */
@@ -110,6 +110,38 @@ async function mined(hash: Hex): Promise<void> {
   }
 }
 
+/**
+ * A case's own read of the chain's receipt of the transaction already sent as `hash`: the chain can answer a send a
+ * moment before it has the receipt, so the receipt is read until there is one. Nothing is sent again, and the chain is
+ * read directly, not through the proxy. One deadline covers every read and every pause: at it, the read in flight is
+ * abandoned and the pause cut short, and the wait hands back null without throwing, so that the case's own assertion
+ * fails by its name. An error answer, or a read that fails before the deadline, throws.
+ */
+async function receiptWithin(hash: Hex): Promise<unknown> {
+  const stop = new AbortController();
+  const deadline = setTimeout(() => stop.abort(), MINED_WITHIN_MS);
+  try {
+    for (;;) {
+      const res = await fetch(rig.url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_getTransactionReceipt', params: [hash] }),
+        signal: stop.signal,
+      });
+      const body = (await res.json()) as { result?: unknown; error?: { message?: unknown } };
+      if (body.error) throw new Error(`eth_getTransactionReceipt: ${String(body.error.message)}`);
+      if (body.result !== null) return body.result;
+      await pause(50, undefined, { signal: stop.signal });
+    }
+  } catch (err) {
+    if (stop.signal.aborted) return null;
+    throw err;
+  } finally {
+    clearTimeout(deadline);
+    stop.abort();
+  }
+}
+
 test("the hand-off: one request and no retry; taken only with the expected hash or request-bound already known; every named error is unknown with only its fixed words; other failed answers are unknown; and nothing of the node's raw text comes out", async () => {
   const rpc = createJsonRpc(proxy.url, 1_000);
   const sends = () => proxy.count('eth_sendRawTransaction');
@@ -118,7 +150,7 @@ test("the hand-off: one request and no retry; taken only with the expected hash 
   const raw = await transfer(2);
   assert.deepEqual(await handOff(rpc, raw), { kind: 'taken' });
   assert.equal(sends() - before, 1);
-  assert.notEqual(await rig.rpc('eth_getTransactionReceipt', [keccak256(raw)]), null, 'and the chain has it');
+  assert.notEqual(await receiptWithin(keccak256(raw)), null, 'and the chain has it');
   // Each named error, in a letter case of its own and with other text around it, is not known, with its words alone.
   for (const words of NAMED_ERRORS) {
     const text = words === "the transaction's fee exceeds the node's configured cap" ? 'tx fee (2.00 ether) EXCEEDS THE CONFIGURED CAP (1.00 ether)' : `Planted Marker: ${words.toUpperCase()} at https://node.example.test/x 0xdeadbeef`;
