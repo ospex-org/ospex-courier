@@ -132,9 +132,11 @@ test('an answer under the cap is decoded by its members: its result is read', as
   }
 });
 
-// The proxy sees the connection closed before the whole body is sent.
+// The proxy sees the connection closed before the whole body is sent. The body is sixteen times the cap, far more
+// than a loopback connection's buffers take: at twice the cap, they could take every byte the reader left unread,
+// and the body went out whole before the reader closed.
 test('an oversized answer cancels its stream', async () => {
-  const { failure, sent } = await asked('test_cancelled', { bytes: 2 * ANSWER_CAP_BYTES, encoding: 'identity', length: 'true' });
+  const { failure, sent } = await asked('test_cancelled', { bytes: 16 * ANSWER_CAP_BYTES, encoding: 'identity', length: 'true' });
   assert.equal(failure?.kind, 'oversized');
   assert.equal(await sent[0]?.whole, false, 'the connection closed before the whole body was sent');
 });

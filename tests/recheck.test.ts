@@ -627,7 +627,7 @@ test('a passing recheck lifts no hold: the chain unreachable, its condition stil
     ...REFUSAL,
   });
   const conditions = async () =>
-    (await db.query<{ id: string; opened: string; cleared: string | null }>(`SELECT id::text, opened_line::text AS opened, cleared_line::text AS cleared FROM conditions WHERE key = 'chain-unreachable' ORDER BY id`)).rows;
+    (await db.query<{ id: string; opened: string; cleared: string | null }>(`SELECT id::text, opened_line::text AS opened, cleared_line::text AS cleared FROM conditions WHERE key = 'chain-unreachable' ORDER BY conditions.id`)).rows;
   try {
     refuseEstimate(s, 2);
     await restart(s, '6000,6000');

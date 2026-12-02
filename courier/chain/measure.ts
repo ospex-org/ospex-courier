@@ -140,11 +140,12 @@ export const SCHEDULE = {
 
 /**
  * The rig's figures, beside the live ones and never in their place: the largest read B and read C the pre-check's
- * test builds at the bounds, and the largest answer to a Cross's call or estimate on the rig (tests/measure.test.ts).
+ * test builds at the bounds, and the largest answer to a Cross's call or estimate on the rig (tests/measure.test.ts),
+ * at the Foundry version the workflows pin, since another version words a refusal at another length.
  * The rig's Cross figure must be below M, and so must its read C figure where no market exists on the set, so that
  * read C's live answer is partial; if one is not, the sizing is not complete.
  */
-export const RIG_SIZES = { readB: 340_327, readC: 271_847, cross: 367 } as const;
+export const RIG_SIZES = { readB: 340_327, readC: 271_847, cross: 249 } as const;
 
 /** The cap from the largest answer measured: twice it, rounded up to a whole MiB, and never under 4 MiB. */
 export function capFrom(M: number): number {

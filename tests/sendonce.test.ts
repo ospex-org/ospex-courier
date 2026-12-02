@@ -13,7 +13,8 @@ import { outcomes, postStop as postStopFrom, stopMessage } from './support/stops
 // Send once, across the lives of the process: the courier killed with no chance
 // to clean up at each point where it can stop, a commit whose acknowledgement
 // is lost, and a stop recorded before a kill. Two processes on one database and
-// one key are in a file of their own (tests/sendonce-two.test.ts). Signatures
+// one key are in a file of their own (tests/sendonce-two.test.ts), and so is a
+// Cross's record before its hand-off (tests/sendonce-record.test.ts). Signatures
 // are counted at the signer in test memory across every process's life;
 // hand-offs at the proxy, which outlives the courier. Each case ends with its
 // bet's record final and the next bet sent and filled.
@@ -259,63 +260,6 @@ test('a stop of a listed quote committed while the courier runs, then a kill aft
   assert.ok(!legs.rows.some((l) => l.order_hash === c.quoteHash.toLowerCase()), 'the stopped quote listed for no later bet');
   // M's quote stays stopped; the case's own stays used up.
   await noForeignTransactions();
-});
-
-for (const wrong of [
-  { name: 'transaction hash', set: `tx_hash = '0x${'ab'.repeat(32)}'`, held: 'signed', stopBet: false },
-  { name: 'state', set: `state = 'intent'`, held: 'intent', stopBet: false },
-  // The bet stopped as well: the gate's own read of the row fences it before the stop is looked at, so the
-  // fenced process writes nothing to the row, not even the stop's close.
-  { name: 'state, with the bet stopped,', set: `state = 'intent'`, held: 'intent', stopBet: true },
-]) {
-  test(`a held sender whose signed row carries a wrong ${wrong.name} is fenced: no hand-off`, async () => {
-    const before = { s: signed(), h: handOffs() };
-    await hooks().arm('after-signed-record', 1);
-    const c = await quoteAndBet();
-    const held = await hooks().reached('after-signed-record');
-    const written = await crossRow(c.betHash);
-    assert.equal(written?.state, 'signed', JSON.stringify(written));
-    // The row alone is changed: the lane and its reservation are still this process's, the seal is valid, and nothing
-    // is stopped, except where the case stops the bet.
-    await pool.query(`UPDATE crosses SET ${wrong.set} WHERE bet_hash = $1`, [c.betHash.toLowerCase()]);
-    if (wrong.stopBet) assert.deepEqual(outcomes(await postStop(url(), stack.rig, c.B, stopMessage(c.B.address, [c.betHash as `0x${string}`]))), ['stopped']);
-    const from = stack.courier.lines.length;
-    await hooks().go(held);
-    await until(async () => stack.courier.lines.slice(from).some((l) => l.includes('this process no longer holds its lane or its reservation')), (v) => v, 30_000, 'the gate fenced');
-    const fenced = await crossRow(c.betHash);
-    assert.deepEqual(
-      { handOffs: handOffs() - before.h, requests: requestsOf(written?.tx_hash), state: fenced?.state, rowHandOffs: fenced?.hand_offs },
-      { handOffs: 0, requests: 0, state: wrong.held, rowHandOffs: 0 },
-      'no hand-off, and the row as the test left it',
-    );
-    // The next life closes it not sent, and nothing reaches the node across both.
-    await killAndRestart();
-    const row = await final(c.betHash);
-    assert.deepEqual([row?.state, row?.hand_offs, handOffs() - before.h], ['not sent', 0, 0]);
-    await noForeignTransactions();
-    await nextFills();
-  });
-}
-
-test("the Cross's record holds the transaction's hash before the node is handed it", async () => {
-  const before = { s: signed(), h: handOffs() };
-  await hooks().arm('after-gate', 1);
-  const c = await quoteAndBet();
-  const held = await hooks().reached('after-gate');
-  // Through the gate, before the request: the record holds the hash of the bytes the signer signed, and the node has
-  // been handed nothing yet.
-  const raw = hooks().signed.at(-1) as Hex;
-  const atGate = await crossRow(c.betHash);
-  assert.deepEqual(
-    { state: atGate?.state, txHash: atGate?.tx_hash?.toLowerCase(), rowHandOffs: atGate?.hand_offs, handOffs: handOffs() - before.h },
-    { state: 'handing off', txHash: keccak256(raw).toLowerCase(), rowHandOffs: 1, handOffs: 0 },
-  );
-  await hooks().go(held);
-  const row = await final(c.betHash);
-  assert.equal(row?.state, 'confirmed', JSON.stringify(row));
-  assert.deepEqual({ s: signed() - before.s, h: handOffs() - before.h, requests: requestsOf(row?.tx_hash) }, { s: 1, h: 1, requests: 1 });
-  await noForeignTransactions();
-  await nextFills();
 });
 
 test("the reserved NODE_REFUSED, produced by nothing in this file's runs: no row and no line holds it, after every hand-off here, its answer taken, lost, dropped, refused by its connection or answered by a named error", async () => {
