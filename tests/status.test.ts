@@ -80,6 +80,16 @@ test('a chain read that fails twice opens chain-unreachable, with a line; the ne
   }
 });
 
+test("the status's node carries its recheck: after a start check that passed, not needed and nothing due, beside every field the check gives", async () => {
+  const node = (await get(stack.courier.url, '/v1/status')).body.node as Record<string, unknown>;
+  assert.deepEqual(node.recheck, { state: 'not needed', rechecks: 0, nextAt: null, openedAt: null, last: null });
+  assert.equal(node.usable, true);
+  assert.deepEqual(
+    Object.keys(node).sort(),
+    ['answers', 'back', 'baseFee', 'checkedAt', 'finalized', 'latest', 'overrideTaken', 'recheck', 'relaySenderSlot', 'timedCall', 'tip', 'trace', 'usable', 'verdicts'],
+  );
+});
+
 // ──────────────── the condition across processes: the next read the records process that succeeds clears it, whichever process makes it ────────────────
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));

@@ -57,7 +57,8 @@ export interface LaneDeps {
   store: Store;
   key: Address;
   run: Run;
-  check: Omit<CheckDeps, 'lane' | 'orders' | 'hooks' | 'courier'>;
+  /** The check's reads. Whether the node takes an override is the node's gate's verdict now, read once per bet as its check starts. */
+  check: Omit<CheckDeps, 'lane' | 'orders' | 'hooks' | 'courier' | 'overrideTaken'> & { overrideTaken: () => boolean };
   hooks: LaneHooks;
   /** The one signer, opened at start. */
   signer: Pick<Signer, 'address' | 'signCross'>;
@@ -154,7 +155,8 @@ export function createLane(deps: LaneDeps): Lane {
   const marksAt = async (F: Header): Promise<void> => {
     await repairMarks({ pool: store.pool, chain: deps.check.chain, rpc: deps.check.rpc, set: deps.check.set }, F);
   };
-  const checkDeps: CheckDeps = { ...deps.check, courier: key, lane: store.lane, orders: store.orders, hooks, repairMarks: marksAt };
+  const { overrideTaken: overrideNow, ...checkReads } = deps.check;
+  const checkDeps: Omit<CheckDeps, 'overrideTaken'> = { ...checkReads, courier: key, lane: store.lane, orders: store.orders, hooks, repairMarks: marksAt };
 
   const settlerFor = (laneKey: Address): Settler =>
     createSettler({
@@ -317,7 +319,7 @@ export function createLane(deps: LaneDeps): Lane {
   async function checked(res: Reserved): Promise<CheckOutcome> {
     const bet = res.bet;
     try {
-      return await checkBet(checkDeps, bet, { epoch: epoch as bigint, reservation: res.reservation });
+      return await checkBet({ ...checkDeps, overrideTaken: overrideNow() }, bet, { epoch: epoch as bigint, reservation: res.reservation });
     } catch (err) {
       if (isDatabaseFailure(err)) throw err;
       deps.log(`lane: the check of a bet failed inside the courier (${err instanceof Error ? err.name : typeof err})`);

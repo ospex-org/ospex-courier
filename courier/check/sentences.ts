@@ -4,7 +4,7 @@
 // recorded or sent, and what to do next.
 
 export const DOOR = {
-  NODE_UNUSABLE: "The courier's node failed the check made when the courier started, so the courier takes no order until it restarts on a node that passes. Nothing was recorded.",
+  NODE_UNUSABLE: "The courier's node failed its check, so the courier takes no order now. The check runs again by itself. Read node.recheck on /v1/status for its progress; send the order again when node.usable is true. Nothing was recorded.",
   NOT_TAKING_BETS: 'The courier is not taking bets right now. This bet was not recorded. Post the same signed bet again.',
   BETS_CLOSED: (gameId: string, closesAt: string, T: string) => `Bets on game ${gameId} close at ${closesAt}, the start plus its window. The chain's time is ${T}, so no later block can take this order.`,
 } as const;

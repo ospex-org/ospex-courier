@@ -4,7 +4,7 @@ import { readdirSync, rmSync } from 'node:fs';
 import { after, before, test } from 'node:test';
 import { promisify } from 'node:util';
 import { MULTICALL_ADDRESS } from '../courier/chain/abi';
-import { checkNode, UNKNOWN_HASH } from '../courier/chain/node';
+import { checkNode, firstFailedRequired, nodeFailures, timedCode, UNKNOWN_HASH } from '../courier/chain/node';
 import { createJsonRpc, headerByTag, type JsonRpc } from '../courier/chain/rpc';
 import { startProxy, type ChainProxy } from './support/proxy';
 import { startRig, type Rig } from './support/rig';
@@ -140,6 +140,14 @@ test('a node that refuses one method at a hash fails that verdict and no other, 
     assert.equal(count.atLatest.saw, 'refused (-32601)');
     assert.equal(count.atUnknownHash.ok, true, 'a refusal at the unknown hash is still the right answer there');
     for (const v of check.verdicts.filter((x) => x !== count)) assert.equal(v.atLatest.ok && v.atBlockBack.ok && v.atUnknownHash.ok, true, v.request);
+    // The start's record keeps the two failed parts, by their names, in order; a refusal has no values to compare.
+    const i = check.verdicts.indexOf(count);
+    assert.deepEqual(nodeFailures(check), [
+      { part: `verdicts[${i}].atLatest`, required: true, saw: 'refused (-32601)' },
+      { part: `verdicts[${i}].atBlockBack`, required: true, saw: 'refused (-32601)' },
+    ]);
+    // The log line's words: the first failed required part, the verdict's own request string and the way it was made.
+    assert.deepEqual(firstFailedRequired(check), { part: `${count.request} at the latest`, saw: 'refused (-32601)' });
   } finally {
     proxy.clear();
   }
@@ -157,6 +165,22 @@ test('a node that ignores the hash and answers at its head is caught by the mult
     assert.equal(probe.atLatest.ok, true, 'at the latest block the head is the block named');
     assert.equal(probe.atBlockBack.ok, false);
     assert.equal(probe.atBlockBack.saw, 'state-mismatch');
+    // What the failed comparison was held to, and what the node gave: the block named, and the head it answered at.
+    const hex64 = /^0x[0-9a-f]{64}$/;
+    const expected = probe.atBlockBack.expected ?? {};
+    const found = probe.atBlockBack.found ?? {};
+    assert.deepEqual(Object.keys(expected), ['number', 'hash', 'timestamp', 'parentHash']);
+    assert.deepEqual(Object.keys(found), ['number', 'timestamp', 'parentHash']);
+    assert.equal(expected.number, check.back?.number);
+    assert.equal(expected.hash, check.back?.hash.toLowerCase());
+    for (const v of [expected.timestamp, found.number, found.timestamp]) assert.match(v ?? '', /^\d+$/);
+    for (const v of [expected.hash, expected.parentHash, found.parentHash]) assert.match(v ?? '', hex64);
+    assert.ok(BigInt(found.number ?? '0') > BigInt(expected.number ?? '0'), `answered for ${found.number}, a block above ${expected.number}`);
+    assert.deepEqual(firstFailedRequired(check), { part: `${probe.request} at the block back`, saw: 'state-mismatch' });
+    assert.deepEqual(
+      nodeFailures(check).find((f) => f.part.endsWith('.atBlockBack')),
+      { part: `verdicts[${check.verdicts.indexOf(probe)}].atBlockBack`, required: true, saw: 'state-mismatch', expected, found },
+    );
     assert.equal(probe.atUnknownHash.ok, false, 'a node that answers for a hash no block has is caught too');
     const relay = check.verdicts.find((v) => v.request.startsWith('eth_call from the sender'));
     assert.equal(relay?.atBlockBack.ok, true, "the relay's own read cannot tell the blocks apart: that is why the probe exists");
@@ -193,10 +217,80 @@ test('the control: a node whose final block is above the head it serves fails th
     assert.equal(check.finalized.ok, false);
     assert.match(check.finalized.saw, /^finalized \(\d+\) is above latest \(\d+\)$/);
     assert.equal(check.usable, false);
+    // The two numbers the line names, kept apart: the latest the final block is held under, and the final block.
+    const [, final, latest] = /^finalized \((\d+)\) is above latest \((\d+)\)$/.exec(check.finalized.saw) ?? [];
+    assert.deepEqual([check.finalized.expected, check.finalized.found], [{ atOrBelow: latest }, { finalized: final }]);
+    assert.deepEqual(firstFailedRequired(check), { part: 'finalized', saw: check.finalized.saw });
   } finally {
     proxy.clear();
     proxy.finalFollows(null);
   }
+});
+
+test("a node whose relay slot 0 is not the relay's sender fails that part, and keeps the word it was held to and the word read", async () => {
+  const other = `0x${'0'.repeat(24)}${'ab'.repeat(20)}`;
+  proxy.rule('eth_getStorageAt', { kind: 'rewriteResult', result: () => other });
+  try {
+    const check = await checkNode(rpc, { relay: rig.addresses.relay, sender: rig.accounts.sender.address });
+    assert.equal(check.usable, false);
+    assert.equal(check.relaySenderSlot.ok, false);
+    const sender = (await rig.rpc('eth_getStorageAt', [rig.addresses.relay, '0x0', 'latest'])) as string;
+    assert.deepEqual([check.relaySenderSlot.expected, check.relaySenderSlot.found], [{ slot: sender.toLowerCase() }, { slot: other }]);
+    assert.deepEqual(nodeFailures(check), [{ part: 'relaySenderSlot', required: true, saw: check.relaySenderSlot.saw, expected: { slot: sender.toLowerCase() }, found: { slot: other } }]);
+  } finally {
+    proxy.clear();
+  }
+});
+
+test('a node that does not take the override keeps the sender it read back, as a part not required: the node stays usable', async () => {
+  const back = `0x${'0'.repeat(24)}${'cd'.repeat(20)}`;
+  proxy.rule('eth_call', { kind: 'rewriteResult', result: (p, result) => (p[2] === undefined ? result : back) });
+  try {
+    const check = await checkNode(rpc, { relay: rig.addresses.relay, sender: rig.accounts.sender.address });
+    assert.equal(check.overrideTaken.ok, false);
+    assert.equal(check.usable, true, 'the override is not needed');
+    assert.deepEqual(nodeFailures(check), [
+      { part: 'overrideTaken', required: false, saw: 'the sender read back was not the one the override wrote', expected: { sender: MULTICALL_ADDRESS.toLowerCase() }, found: { sender: `0x${'cd'.repeat(20)}` } },
+    ]);
+    assert.equal(firstFailedRequired(check), null, 'no required part failed');
+  } finally {
+    proxy.clear();
+  }
+});
+
+test('a node that runs the timed call at the wrong time fails that part, and keeps the four answers it was held to and the four it gave', async () => {
+  // The timed call's code swapped for one that never reverts: at the later block the call answers where it must be refused.
+  proxy.rule('eth_call', {
+    kind: 'rewrite',
+    params: (params) => {
+      const call = params[0] as { to?: string; data?: string };
+      return call.to === undefined ? [{ ...call, data: timedCode(2n ** 63n) }, ...params.slice(1)] : params;
+    },
+  });
+  try {
+    const check = await checkNode(rpc, { relay: rig.addresses.relay, sender: rig.accounts.sender.address });
+    assert.equal(check.usable, false);
+    assert.equal(check.timedCall.ok, false);
+    assert.deepEqual(
+      [check.timedCall.expected, check.timedCall.found],
+      [
+        { callOlder: 'answered', limited: 'answered', callLater: 'refused', estimateLater: 'refused' },
+        { callOlder: 'answered', limited: 'answered', callLater: 'answered', estimateLater: 'refused' },
+      ],
+    );
+    assert.deepEqual(firstFailedRequired(check), { part: 'timedCall', saw: check.timedCall.saw });
+  } finally {
+    proxy.clear();
+  }
+});
+
+test('a node that passes keeps no failed part, and no part carries values', async () => {
+  const check = await checkNode(rpc, { relay: rig.addresses.relay, sender: rig.accounts.sender.address });
+  assert.equal(check.usable, true);
+  assert.deepEqual(nodeFailures(check), []);
+  assert.equal(firstFailedRequired(check), null);
+  const outcomes = [...check.verdicts.flatMap((v) => [v.atLatest, v.atBlockBack, v.atUnknownHash]), check.relaySenderSlot, check.overrideTaken, check.timedCall, check.finalized, check.baseFee, check.tip];
+  assert.deepEqual(outcomes.filter((o) => 'expected' in o || 'found' in o), []);
 });
 
 test('the proxy answers the finalized tag with the block the test names', async () => {

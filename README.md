@@ -79,7 +79,7 @@ a value in this repository (`.env.example` lists them).
   reverted Cross's reason then reads "unavailable". Its calls are made from `COURIER_ADDRESS`, or, where that is not
   set, from the relay's sender, and it records which. It prints the verdicts, writes them to `runs/`, and exits 1 when
   the node fails a request the check needs. The web process runs the same check at every start and serves the
-  verdicts on the status address; while its node fails one, the door takes no order (`NODE_UNUSABLE`).
+  verdicts on the status address; while its node fails one, the door takes no order (`NODE_UNUSABLE`), and the courier checks again by itself: 15 seconds after a failed check, then 30, doubling to every 10 minutes, until one complete required check passes. No restart is needed. `GET /v1/status` shows the recheck's progress in `node.recheck`; `node.usable` is true once a check has passed.
 - **`yarn operator`** is the operator's command, run by hand. `yarn operator shut --copy-time <time>`, after every
   old courier process is stopped and before any courier starts on a database restored from an older copy, records
   the restore and shuts every lane by its line: no lane, old or new, reserves, signs or hands off on that database
@@ -121,8 +121,8 @@ in the lower half of the curve's order. `role` is not signed:
 courier, the first one posted.
 
 The checks, in order; the first that fails is the answer. Before admission (no row, no line; counted by code
-on the status address): the body's shape and its size (8 KB), the caller's minute, the node's gate (`503
-NODE_UNUSABLE` while the node failed the check made at this process's start), the order's own rules as the
+on the status address): the body's shape and its size (8 KB), the caller's minute, the node's gate
+(`503 NODE_UNUSABLE` while no complete required check of the node has passed in this process; the courier checks it again by itself), the order's own rules as the
 contract has them (`PRICE_OUT_OF_RANGE`, `STAKE_NOT_IN_LOTS`, `MIN_FILL_ABOVE_STAKE`, `UNKNOWN_MARKET_CONTRACT`,
 `INVALID_LINE`), the signature (`BAD_SIGNATURE`: not in the form the contract takes, or, for an order the account
 signs itself, not the account's), the hash on record (a repeat is answered from the record, the
@@ -307,7 +307,7 @@ not a measured optimum or a ceiling), with its indexes cleaned at every vacuum. 
 serves the settings as the database holds them, under `database.maintenance`, and the bytes a row takes with its
 indexes under `database.tables` and `database.growth`.
 
-The database's certificate is checked against `db/database-ca.pem`: Amazon's global bundle for its database service, from https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem, sha256 `90a6f1a7978a1b1b096dca6c57511ca48d3b8cf052f8e704baf358f34ea2f21b`. To check the file: `sha256sum db/database-ca.pem`. The certificate must also name the database's host, by name or by address. A database on this machine is reached without TLS unless `DATABASE_CA_FILE` names a file. A file that holds no certificate is refused.
+The database's certificate is checked against `db/database-ca.pem`: Amazon's global bundle for its database service, from https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem, sha256 `90a6f1a7978a1b1b096dca6c57511ca48d3b8cf052f8e704baf358f34ea2f21b`. To check the file: `sha256sum db/database-ca.pem`. The certificate must also name the database's host, by name or by address. A database on this machine is reached without TLS unless `DATABASE_CA_FILE` names a file. A file that holds no certificate is refused. An option in `DATABASE_URL` cannot turn verification off: only the URL's user, password, host, port and database are read.
 
 ## The published list
 

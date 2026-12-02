@@ -11,6 +11,7 @@ import {
   maxPriorityFee,
   multicallAt,
   NodeFailure,
+  StateMismatch,
   storageAt,
   traceOf,
   transactionCountAt,
@@ -43,6 +44,19 @@ export interface Outcome {
   ok: boolean;
   /** What was seen: an answer in the shape expected, or the failure by its class and code. */
   saw: string;
+  /**
+   * Where a comparison failed, what it was held to and what the node gave: heights and times as decimal strings,
+   * hashes and addresses as lowercase hex. Never a node's address or a key.
+   */
+  expected?: Record<string, string>;
+  found?: Record<string, string>;
+}
+
+/** A comparison that failed: what was seen, and the values on each side. */
+interface Mismatch {
+  saw: string;
+  expected: Record<string, string>;
+  found: Record<string, string>;
 }
 
 export interface Verdict {
@@ -89,15 +103,26 @@ export const UNKNOWN_HASH: Hex = keccak256(toBytes('ospex courier: a hash no blo
 
 function failed(err: unknown): Outcome {
   const d = describeNodeFailure(err);
-  return { ok: false, saw: `${d.kind}${d.code === null ? '' : ` (${d.code})`}` };
+  const saw = `${d.kind}${d.code === null ? '' : ` (${d.code})`}`;
+  // The multicall's answer for another block: the named header, and what the node answered for.
+  if (err instanceof StateMismatch) {
+    return {
+      ok: false,
+      saw,
+      expected: { number: err.expected.number.toString(), hash: err.expected.hash.toLowerCase(), timestamp: err.expected.timestamp.toString(), parentHash: err.expected.parentHash.toLowerCase() },
+      found: { number: err.found.number.toString(), timestamp: err.found.timestamp.toString(), parentHash: err.found.parentHash.toLowerCase() },
+    };
+  }
+  return { ok: false, saw };
 }
 
 /** The outcome of a request that must succeed, judged by `check` on its answer. */
-async function expectAnswer<T>(work: () => Promise<T>, check: (answer: T) => string | null): Promise<Outcome> {
+async function expectAnswer<T>(work: () => Promise<T>, check: (answer: T) => string | Mismatch | null): Promise<Outcome> {
   try {
     const answer = await work();
     const problem = check(answer);
-    return problem === null ? { ok: true, saw: 'answered as expected' } : { ok: false, saw: problem };
+    if (problem === null) return { ok: true, saw: 'answered as expected' };
+    return typeof problem === 'string' ? { ok: false, saw: problem } : { ok: false, ...problem };
   } catch (err) {
     return failed(err);
   }
@@ -215,7 +240,8 @@ export async function checkNode(rpc: JsonRpc, targets: NodeCheckTargets, now: ()
       slot: await storageAt(rpc, targets.relay, RELAY_SENDER_SLOT, byHash(latest.hash)),
       sender: decodeFunctionResult({ abi: RELAY_ABI, functionName: 's_sender', data: await callAt(rpc, { to: targets.relay, data: relayRead }, byHash(latest.hash)) }) as Address,
     }),
-    ({ slot, sender }) => (slot === slotWord(sender) ? null : `the relay's slot 0 does not hold its sender ${sender}`),
+    ({ slot, sender }) =>
+      slot === slotWord(sender) ? null : { saw: `the relay's slot 0 does not hold its sender ${sender}`, expected: { slot: slotWord(sender) }, found: { slot: slot.toLowerCase() } },
   );
 
   // The override: the relay's slot 0 set to the multicall contract for one call, and the sender read back as that.
@@ -224,7 +250,9 @@ export async function checkNode(rpc: JsonRpc, targets: NodeCheckTargets, now: ()
     () => callAt(rpc, { to: targets.relay, data: relayRead }, byHash(latest.hash), override),
     (out) => {
       const sender = decodeFunctionResult({ abi: RELAY_ABI, functionName: 's_sender', data: out }) as Address;
-      return sender.toLowerCase() === MULTICALL_ADDRESS.toLowerCase() ? null : 'the sender read back was not the one the override wrote';
+      return sender.toLowerCase() === MULTICALL_ADDRESS.toLowerCase()
+        ? null
+        : { saw: 'the sender read back was not the one the override wrote', expected: { sender: MULTICALL_ADDRESS.toLowerCase() }, found: { sender: sender.toLowerCase() } };
     },
   );
 
@@ -253,9 +281,10 @@ export async function checkNode(rpc: JsonRpc, targets: NodeCheckTargets, now: ()
       const callLater = await run(() => rpc.request('eth_call', [call, later]));
       const estimateLater = await run(() => rpc.request('eth_estimateGas', [call, later]));
       const seen = { callOlder, limited, callLater, estimateLater };
+      const expected = { callOlder: 'answered', limited: 'answered', callLater: 'refused', estimateLater: 'refused' };
       return callOlder === 'answered' && limited === 'answered' && callLater === 'refused' && estimateLater === 'refused'
         ? { ok: true, saw: 'answered as expected' }
-        : { ok: false, saw: `the call did not run at each block's own time: ${JSON.stringify(seen)}` };
+        : { ok: false, saw: `the call did not run at each block's own time: ${JSON.stringify(seen)}`, expected, found: seen };
     } catch (err) {
       return failed(err);
     }
@@ -268,7 +297,10 @@ export async function checkNode(rpc: JsonRpc, targets: NodeCheckTargets, now: ()
       const final = await headerByTag(rpc, 'finalized');
       return { final, after: await headerByTag(rpc, 'latest') };
     },
-    ({ final, after }) => (final.number <= after.number ? null : `finalized (${final.number}) is above latest (${after.number})`),
+    ({ final, after }) =>
+      final.number <= after.number
+        ? null
+        : { saw: `finalized (${final.number}) is above latest (${after.number})`, expected: { atOrBelow: after.number.toString() }, found: { finalized: final.number.toString() } },
   );
 
   // The base fee of the latest block, which the sender's fee cap is set from.
@@ -298,6 +330,55 @@ export async function checkNode(rpc: JsonRpc, targets: NodeCheckTargets, now: ()
     trace,
     usable,
   };
+}
+
+/** One failed part of a check, as the start's record keeps it: its name, whether the gate needs it, and what was seen. */
+export interface PartFailed {
+  part: string;
+  required: boolean;
+  saw: string;
+  expected?: Record<string, string>;
+  found?: Record<string, string>;
+}
+
+const VERDICT_WAYS = [
+  ['atLatest', 'at the latest'],
+  ['atBlockBack', 'at the block back'],
+  ['atUnknownHash', 'at a hash no block has'],
+] as const;
+
+/** The parts of a check, in their order, each with its outcome, whether the gate needs it, and its words in a log line. */
+function partsOf(check: NodeCheck): Array<{ part: string; words: string; required: boolean; outcome: Outcome }> {
+  const parts: Array<{ part: string; words: string; required: boolean; outcome: Outcome }> = [];
+  check.verdicts.forEach((v, i) => {
+    for (const [way, words] of VERDICT_WAYS) parts.push({ part: `verdicts[${i}].${way}`, words: `${v.request} ${words}`, required: true, outcome: v[way] });
+  });
+  for (const field of ['relaySenderSlot', 'overrideTaken', 'timedCall', 'finalized', 'baseFee', 'tip'] as const) {
+    parts.push({ part: field, words: field, required: field !== 'overrideTaken', outcome: check[field] });
+  }
+  return parts;
+}
+
+/**
+ * Every part of a check that failed, in the parts' order, the optional override included: what the start's
+ * `run started` line keeps as `nodeFailed`. The trace is not one of them.
+ */
+export function nodeFailures(check: NodeCheck): PartFailed[] {
+  return partsOf(check)
+    .filter((p) => !p.outcome.ok)
+    .map((p) => ({
+      part: p.part,
+      required: p.required,
+      saw: p.outcome.saw,
+      ...(p.outcome.expected === undefined ? {} : { expected: p.outcome.expected }),
+      ...(p.outcome.found === undefined ? {} : { found: p.outcome.found }),
+    }));
+}
+
+/** The first required part that failed, in the parts' order, in a log line's words; null when every one passed. */
+export function firstFailedRequired(check: NodeCheck): { part: string; saw: string } | null {
+  const first = partsOf(check).find((p) => p.required && !p.outcome.ok);
+  return first === undefined ? null : { part: first.words, saw: first.outcome.saw };
 }
 
 /** eth_estimateGas of a call with no target (a creation), at a named block. */

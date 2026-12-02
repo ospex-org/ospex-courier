@@ -1,5 +1,6 @@
 import type { Address } from 'viem';
 import type { NodeCheck } from '../chain/node';
+import type { RecheckStatus } from '../chain/recheck';
 import type { AnswerMark } from '../chain/rpc';
 import type { Lane } from '../check/lane';
 import type { BettingSet } from '../chain/set';
@@ -25,7 +26,10 @@ export interface StatusDeps {
   store: Store;
   chain: ChainReader;
   set: BettingSet;
-  node: NodeCheck;
+  /** The node's gate: the verdict it holds now, the start's or a passing recheck's. */
+  node: () => NodeCheck;
+  /** The node's recheck: where it stands, how many have run, when the next is due, when the gate opened, and the last one whole. */
+  recheck: () => RecheckStatus;
   /** The mark on the node's answers since this process started: the cap, the largest read, and the count refused at the cap. */
   answers: () => AnswerMark;
   /** This process's lane: the key's address, the epoch it took, and whether it has stopped taking bets. */
@@ -140,7 +144,7 @@ export async function status(deps: StatusDeps): Promise<Record<string, unknown>>
       },
       ...(await senderState(deps)),
     },
-    node: { ...deps.node, answers: deps.answers() },
+    node: { ...deps.node(), recheck: deps.recheck(), answers: deps.answers() },
     bounds: BOUNDS,
     /** What the chain itself allows, pinned from its client's source: the most gas one transaction may carry. */
     chainLimits: CHAIN_LIMITS,

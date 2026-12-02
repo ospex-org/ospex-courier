@@ -39,6 +39,8 @@ export interface CourierEnv {
    */
   COURIER_KEYSTORE_JSON?: string;
   COURIER_KEYSTORE_PASSWORD?: string;
+  /** The node's recheck on a test's schedule, `first,cap` in milliseconds: read by the tests' start file alone. */
+  COURIER_TEST_RECHECK_MS?: string;
 }
 
 /** The key's two settings for the child alone: the run's test keystore for the courier's address, unless the test gave its own. */
@@ -72,6 +74,8 @@ export interface HookControl {
   disarm(point: HoldPoint): Promise<void>;
   /** The next hold reached, at this point where one is named, in the order they were reached. */
   reached(point?: HoldPoint): Promise<Held>;
+  /** Every hook point this process reached, in order, armed or not: a count at a point, never waited on and never held. */
+  pointsReached: Array<{ point: HoldPoint; bet: Hex | null }>;
   /** Lets the check held there go on. */
   go(held: Held): Promise<void>;
   /**
@@ -824,6 +828,7 @@ function control(child: ChildProcess, lines: () => readonly string[]): HookContr
   let id = 0;
   const acks = new Map<number, { resolve: () => void; reject: (err: Error) => void }>();
   const helds: Held[] = [];
+  const pointsReached: HookControl['pointsReached'] = [];
   const waiters: Array<{ point: HoldPoint | undefined; resolve: (h: Held) => void; reject: (err: Error) => void }> = [];
   const observed: HookControl['observed'] = [];
   const signed: Hex[] = [];
@@ -866,6 +871,8 @@ function control(child: ChildProcess, lines: () => readonly string[]): HookContr
       const w = waiters.findIndex((x) => x.point === undefined || x.point === h.point);
       if (w >= 0) waiters.splice(w, 1)[0]?.resolve(h);
       else helds.push(h);
+    } else if (m.type === 'reached') {
+      pointsReached.push({ point: m.point as HoldPoint, bet: m.bet ?? null });
     } else if (m.type === 'observe') {
       observed.push({ what: m.what as 'candidates' | 'walk input', hashes: m.hashes ?? [] });
     }
@@ -885,6 +892,7 @@ function control(child: ChildProcess, lines: () => readonly string[]): HookContr
   return {
     arm: (point, times = 1) => ask({ type: 'arm', point, times }),
     disarm: (point) => ask({ type: 'disarm', point }),
+    pointsReached,
     reached(point) {
       const i = helds.findIndex((h) => point === undefined || h.point === point);
       if (i >= 0) return Promise.resolve(helds.splice(i, 1)[0] as Held);

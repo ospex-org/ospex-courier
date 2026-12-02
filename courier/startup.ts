@@ -1,6 +1,7 @@
 import { createServer, type Server } from 'node:http';
 import type { Address } from 'viem';
-import { checkNode, type NodeCheck } from './chain/node';
+import { checkNode, nodeFailures, type NodeCheck } from './chain/node';
+import { createNodeGate, type NodeGate } from './chain/recheck';
 import { ANSWER_CAP_BYTES, answerMark, chainId, createJsonRpc, describeNodeFailure, type JsonRpc } from './chain/rpc';
 import { readSet, SetRefused, type BettingSet } from './chain/set';
 import { createChainReader, type ChainReader } from './chain/snapshot';
@@ -66,7 +67,9 @@ export interface RunningService {
   port: number;
   run: Run;
   set: BettingSet;
-  node: NodeCheck;
+  /** The node's verdict the gate holds now: the start's, or the one complete passing recheck's. */
+  readonly node: NodeCheck;
+  nodeGate: NodeGate;
   store: Store;
   chain: ChainReader;
   rpc: JsonRpc;
@@ -84,6 +87,8 @@ export interface StartupOptions {
   hooks?: LaneHooks;
   /** A test authority standing in for db/database-ca.pem. Passed by the tests' start file only; the production start file passes none. */
   pinnedAuthority?: URL;
+  /** The recheck's schedule in place of 15 s doubling to 600 s. Passed by the tests' start file only; the production start file passes none. */
+  recheck?: { firstMs: number; capMs: number };
 }
 
 export async function startService(env: Record<string, string | undefined>, options: StartupOptions = {}): Promise<RunningService> {
@@ -143,8 +148,12 @@ export async function startService(env: Record<string, string | undefined>, opti
 
   // What the node can do, proved, from the key's address. The verdict is kept: while it fails one the pre-check needs,
   // the door takes no order (the node's gate), and it is served on the status address.
-  const node = await checkNode(rpc, { relay: set.relay, sender: config.courierAddress, ...(config.traceCheckTransaction === undefined ? {} : { traceTransaction: config.traceCheckTransaction }) }, now);
+  const targets = { relay: set.relay, sender: config.courierAddress, ...(config.traceCheckTransaction === undefined ? {} : { traceTransaction: config.traceCheckTransaction }) };
+  const node = await checkNode(rpc, targets, now);
   log(`courier: the node ${node.usable ? 'honours' : 'does not honour'} every request the pre-check makes at a block's hash; override ${node.overrideTaken.ok ? 'taken' : 'not taken'}`);
+  // The node's gate. A start check that failed is made again by itself, whole, one attempt at a time; the gate opens on
+  // one complete pass, and every reader of the verdict reads the gate's. It opens no other hold.
+  const gate = createNodeGate(node, { check: () => checkNode(rpc, targets, now), now, log, ...(options.recheck === undefined ? {} : { schedule: options.recheck }) });
 
   // The key: its two settings, read here and nowhere else, the keystore opened at once and the key turned into the
   // signer's account, which is all that is kept. Once it is open the two settings leave this process's environment.
@@ -154,6 +163,7 @@ export async function startService(env: Record<string, string | undefined>, opti
   try {
     signer = openKey(env, { address: config.courierAddress, relay: set.relay, matching: set.matching, chainId: set.chainId, laneNow: () => laneHeld(), hooks: options.hooks });
   } catch (err) {
+    gate.stop();
     await store.close().catch(() => undefined);
     throw err;
   }
@@ -172,7 +182,7 @@ export async function startService(env: Record<string, string | undefined>, opti
     store,
     key: config.courierAddress,
     run,
-    check: { chain, rpc, set, published, overrideTaken: node.overrideTaken.ok },
+    check: { chain, rpc, set, published, overrideTaken: () => gate.verdict().overrideTaken.ok },
     hooks: options.hooks ?? NO_HOOKS,
     signer,
     log,
@@ -180,8 +190,12 @@ export async function startService(env: Record<string, string | undefined>, opti
   laneHeld = () => lane.held();
   let taken;
   try {
-    taken = await lane.take({ chainId: set.chainId.toString(), entry: set.entryId.toString(), nodeUsable: node.usable });
+    // The start's record keeps every part of the start check that failed, the optional override included, with the
+    // values of a comparison that failed.
+    const nodeFailed = nodeFailures(node);
+    taken = await lane.take({ chainId: set.chainId.toString(), entry: set.entryId.toString(), nodeUsable: node.usable, ...(nodeFailed.length === 0 ? {} : { nodeFailed }) });
   } catch (err) {
+    gate.stop();
     await store.close().catch(() => undefined);
     throw new StartupRefused(`the lane could not be taken: ${databaseRefusal(err)}`);
   }
@@ -207,7 +221,7 @@ export async function startService(env: Record<string, string | undefined>, opti
   const limiter = createAddressLimiter(BOUNDS.requestsPerAddressPerMinute);
   // The stop route's own count: a second limiter, so a stop is held up by no other request from its address, and holds none up.
   const stopLimiter = createAddressLimiter(BOUNDS.stopsPerAddressPerMinute);
-  const handler = createRequestHandler({ store, chain, set, node, answers: mark.read, lane, run, counters, limiter, stopLimiter, settings: { lowPol: config.lowPol }, published, notYetBuilt: NOT_YET_BUILT, log });
+  const handler = createRequestHandler({ store, chain, set, node: gate.verdict, recheck: gate.recheck, answers: mark.read, lane, run, counters, limiter, stopLimiter, settings: { lowPol: config.lowPol }, published, notYetBuilt: NOT_YET_BUILT, log });
   // The server's own timeout on a request arriving: a stated number (http/limits.ts), not Node's five minutes; and
   // how often it looks, so the close comes within a second of the number and not within Node's thirty.
   const server: Server = createServer({ requestTimeout: TIMEOUTS.requestMs, connectionsCheckingInterval: TIMEOUTS.checkEveryMs }, handler);
@@ -229,13 +243,18 @@ export async function startService(env: Record<string, string | undefined>, opti
     port,
     run,
     set,
-    node,
+    get node() {
+      return gate.verdict();
+    },
+    nodeGate: gate,
     store,
     chain,
     rpc,
     config,
     close(reason = 'close') {
       closing ??= (async () => {
+        // The recheck first: no attempt starts after this, and one in flight is dropped when it ends.
+        gate.stop();
         await new Promise<void>((resolve) => server.close(() => resolve()));
         server.closeAllConnections();
         limiter.close();

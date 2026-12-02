@@ -101,6 +101,9 @@ function tamperWith(checked: unknown, how: NonNullable<SignerFault['tamper']>): 
 
 const hooks: LaneHooks = {
   at(point: HoldPoint, bet: Hex | null): Promise<void> {
+    // Every point reached is told to the test, armed or not, before any hold: a count at the reservation's boundary,
+    // and at each other point, that never holds the runner.
+    send({ type: 'reached', point, bet });
     const left = armed.get(point) ?? 0;
     if (left <= 0) return Promise.resolve();
     armed.set(point, left - 1);
@@ -147,7 +150,17 @@ const FORCED_EXIT_MS = 10_000;
 // this start file reads. The production start file passes none.
 const pinnedStandIn = (process.env.COURIER_TEST_PINNED_CA ?? '').trim();
 
-startService(process.env, { hooks, ...(pinnedStandIn === '' ? {} : { pinnedAuthority: pathToFileURL(pinnedStandIn) }) }).then(
+// The node's recheck on a test's schedule: the setting COURIER_TEST_RECHECK_MS, `first,cap` in milliseconds (for
+// example `200,1600`), in place of 15 s doubling to 600 s. Only this start file reads it.
+const recheckMs = (process.env.COURIER_TEST_RECHECK_MS ?? '').trim();
+const recheck = (() => {
+  if (recheckMs === '') return undefined;
+  const [first, cap] = recheckMs.split(',').map(Number);
+  if (first === undefined || cap === undefined || !Number.isInteger(first) || !Number.isInteger(cap) || first <= 0 || cap < first) throw new Error('COURIER_TEST_RECHECK_MS is not first,cap in milliseconds');
+  return { firstMs: first, capMs: cap };
+})();
+
+startService(process.env, { hooks, ...(pinnedStandIn === '' ? {} : { pinnedAuthority: pathToFileURL(pinnedStandIn) }), ...(recheck === undefined ? {} : { recheck }) }).then(
   (service) => {
     console.log(`courier: listening on port ${service.port}, run ${service.run.id}`);
     const stop = (signal: string) => {

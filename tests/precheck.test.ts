@@ -548,7 +548,9 @@ test("one block: a node that fails the check made at the courier's start. It ans
   proxy.rule('eth_estimateGas', { kind: 'rewrite', params: lying });
   let started: (CourierProcess & { hooks?: HookControl }) | null = null;
   try {
-    started = await stack.restartCourier({ hooked: true });
+    // The recheck's schedule set so long that no recheck runs in this case: the door stays as the start check left it.
+    await stack.courier.stop();
+    started = stack.courier = await startHookedCourier({ ...stack.env, COURIER_TEST_RECHECK_MS: '3600000,3600000' });
     const status = await get(started.url, '/v1/status');
     assert.equal((status.body.node as { usable: boolean }).usable, false);
     const M = await freshAccount();
@@ -561,7 +563,7 @@ test("one block: a node that fails the check made at the courier's start. It ans
       const answer = await postOrder(started.url, rig, M, role, order as Order);
       assert.equal(answer.status, 503, JSON.stringify(answer.body));
       assert.equal(answer.body.code, 'NODE_UNUSABLE');
-      assert.equal(answer.body.error, "The courier's node failed the check made when the courier started, so the courier takes no order until it restarts on a node that passes. Nothing was recorded.");
+      assert.equal(answer.body.error, "The courier's node failed its check, so the courier takes no order now. The check runs again by itself. Read node.recheck on /v1/status for its progress; send the order again when node.usable is true. Nothing was recorded.");
     }
     assert.equal((await pool.query('SELECT count(*)::int AS n FROM orders WHERE account = $1', [M.address.toLowerCase()])).rows[0].n, 0, 'no row');
   } finally {
