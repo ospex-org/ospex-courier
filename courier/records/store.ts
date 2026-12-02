@@ -1,5 +1,7 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { X509Certificate } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
+import { checkServerIdentity, type PeerCertificate } from 'node:tls';
 import pg from 'pg';
 import { LOOPBACK_HOSTS } from '../config';
 import { createConditions, type Conditions } from './conditions';
@@ -20,29 +22,79 @@ export class StoreRefused extends Error {
 }
 
 /**
- * The certificate authority the courier verifies its database against, off
- * this machine: db/database-ca.pem, the public bundle that verifies the chain
- * the add-on's host presents, pinned at the first release. Until it is pinned
- * there is no file, and a database off this machine is refused rather than
- * reached with verification turned off.
+ * The certificate authorities the courier verifies its database against, off
+ * this machine: db/database-ca.pem, the public bundle of the database
+ * service's authorities, copied byte for byte from where its source publishes
+ * it (the README names the source and the digest).
  */
 const PINNED_AUTHORITY = new URL('../../db/database-ca.pem', import.meta.url);
 
+/** The authorities a connection is verified against: the PEM text, the name it is known by, and its certificates' count. */
+export interface DatabaseAuthority {
+  pem: string;
+  /** The name a line or a refusal gives it, never its text. */
+  source: 'DATABASE_CA_FILE' | 'db/database-ca.pem';
+  certificates: number;
+}
+
 /**
- * The authority to verify against: the pinned bundle, or the file DATABASE_CA_FILE
- * names (a test authority). A named file that cannot be read refuses, rather
- * than falling back to anything; no pinned file and no named file is null,
- * which reaches a database on this machine plain and refuses one elsewhere.
+ * The authority a connection to `url` is verified against. A file that
+ * DATABASE_CA_FILE names applies to any host (an empty setting names none).
+ * With none named, a database on this machine is reached plain (null), and
+ * one off it is verified against the pinned bundle; where that file is
+ * absent, null, and connectionSettings refuses the host. A named file that
+ * cannot be read refuses rather than falling back to anything, and so does a
+ * file whose text is not PEM certificates alone. `pinned` is the bundle's
+ * place: only the tests name another, to stand in for it.
  */
-export function pinnedAuthority(file?: string): string | null {
-  if (file !== undefined && file !== '') {
+export function databaseAuthority(url: URL, named: string | undefined, pinned: URL = PINNED_AUTHORITY): DatabaseAuthority | null {
+  if (named !== undefined && named !== '') {
+    let text: string;
     try {
-      return readFileSync(file, 'utf8');
+      text = readFileSync(named, 'utf8');
     } catch {
       throw new StoreRefused('DATABASE_CA_FILE could not be read');
     }
+    return checkedAuthority(text, 'DATABASE_CA_FILE');
   }
-  return existsSync(PINNED_AUTHORITY) ? readFileSync(PINNED_AUTHORITY, 'utf8') : null;
+  if (LOOPBACK_HOSTS.has(url.hostname)) return null;
+  let text: string;
+  try {
+    text = readFileSync(pinned, 'utf8');
+  } catch {
+    return null;
+  }
+  return checkedAuthority(text, 'db/database-ca.pem');
+}
+
+/**
+ * A file's text as authorities: every PEM block in it a certificate, at least
+ * one of them, and each one parsed. Nonempty text is not a certificate, and a
+ * private key in the file is refused rather than handed to TLS. Whether the
+ * certificates' issuers are trusted, and whether the server's certificate
+ * names the host, are TLS's checks at the connection.
+ */
+function checkedAuthority(text: string, source: DatabaseAuthority['source']): DatabaseAuthority {
+  const labels = [...text.matchAll(/-----BEGIN ([^\r\n]*?)-----/g)].map((m) => m[1]);
+  if (labels.some((label) => label !== 'CERTIFICATE')) throw new StoreRefused(`${source} holds a block that is not a certificate; remove it`);
+  if (labels.length === 0) throw new StoreRefused(`${source} holds no certificate; name a file of PEM certificates`);
+  const blocks = text.match(/-----BEGIN CERTIFICATE-----\r?\n[\s\S]*?-----END CERTIFICATE-----/g) ?? [];
+  if (blocks.length !== labels.length) throw new StoreRefused(`${source} holds a certificate that does not parse; replace the file`);
+  for (const block of blocks) {
+    try {
+      new X509Certificate(block);
+    } catch {
+      throw new StoreRefused(`${source} holds a certificate that does not parse; replace the file`);
+    }
+  }
+  return { pem: text, source, certificates: blocks.length };
+}
+
+/** The line the web process and the release print before their first connection: what the database is verified against. */
+export function authorityLine(authority: DatabaseAuthority | null): string {
+  return authority === null
+    ? 'courier: the database is on this machine and is reached without TLS'
+    : `courier: the database's certificate will be verified against ${authority.source} (${authority.certificates} certificates)`;
 }
 
 /**
@@ -53,8 +105,11 @@ export function pinnedAuthority(file?: string): string | null {
  * With an authority the connection uses TLS and checks the server's
  * certificate against that authority and its name against the host, whatever
  * the host: that is how the tests prove the check against a test authority,
- * and how the app reaches its add-on. With no authority, a database on this
- * machine is reached plain, and one anywhere else is refused.
+ * and how the app reaches its add-on. The name is checked here against the
+ * host DATABASE_URL names, a DNS name or an address alike: pg gives TLS a
+ * name to check for a DNS name only, and for an address none. With no
+ * authority, a database on this machine is reached plain, and one anywhere
+ * else is refused.
  */
 export function connectionSettings(databaseUrl: string, authority: string | null, max = 4): pg.PoolConfig {
   let url: URL;
@@ -69,13 +124,14 @@ export function connectionSettings(databaseUrl: string, authority: string | null
     throw new StoreRefused('DATABASE_URL names a database off this machine and no certificate authority is pinned (db/database-ca.pem): it is not reached with verification off');
   }
   const database = decodeURIComponent(url.pathname.replace(/^\//, ''));
+  const host = url.hostname.replace(/^\[(.*)\]$/, '$1');
   return {
-    host: url.hostname.replace(/^\[(.*)\]$/, '$1'),
+    host,
     port: url.port === '' ? 5432 : Number(url.port),
     user: decodeURIComponent(url.username),
     password: decodeURIComponent(url.password),
     ...(database === '' ? {} : { database }),
-    ssl: authority === null ? false : { ca: authority, rejectUnauthorized: true },
+    ssl: authority === null ? false : { ca: authority, rejectUnauthorized: true, checkServerIdentity: (_name: string, cert: PeerCertificate) => checkServerIdentity(host, cert) },
     max,
     connectionTimeoutMillis: POOL_WAIT_MS,
   };
@@ -89,11 +145,11 @@ export const POOL_WAIT_EXHAUSTED = /timeout exceeded when trying to connect/i;
 
 /**
  * A pool on DATABASE_URL. The one function the release step and the web
- * process make their connection through. The authority is the pinned bundle
- * unless a caller (a test) passes its own. `max` is the pool's connections:
- * four for the reads and the records, one for the door (below).
+ * process make their connection through, with the authority
+ * databaseAuthority decided for it, or one a test passes. `max` is the pool's
+ * connections: four for the reads and the records, one for the door (below).
  */
-export function openPool(databaseUrl: string, authority: string | null = pinnedAuthority(), max = 4): pg.Pool {
+export function openPool(databaseUrl: string, authority: string | null, max = 4): pg.Pool {
   return new pg.Pool(connectionSettings(databaseUrl, authority, max));
 }
 

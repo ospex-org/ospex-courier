@@ -307,11 +307,7 @@ not a measured optimum or a ceiling), with its indexes cleaned at every vacuum. 
 serves the settings as the database holds them, under `database.maintenance`, and the bytes a row takes with its
 indexes under `database.tables` and `database.growth`.
 
-Off this machine the connection uses TLS and checks the server's certificate against a pinned authority. No
-authority is pinned yet: `db/database-ca.pem` is added at the first release, as the public bundle that verifies the
-chain the add-on's host presents. Until then a database off this machine is refused rather than reached with
-verification off. An option in `DATABASE_URL` cannot turn verification off: only the URL's user, password, host,
-port and database are read.
+The database's certificate is checked against `db/database-ca.pem`: Amazon's global bundle for its database service, from https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem, sha256 `90a6f1a7978a1b1b096dca6c57511ca48d3b8cf052f8e704baf358f34ea2f21b`. To check the file: `sha256sum db/database-ca.pem`. The certificate must also name the database's host, by name or by address. A database on this machine is reached without TLS unless `DATABASE_CA_FILE` names a file. A file that holds no certificate is refused.
 
 ## The published list
 

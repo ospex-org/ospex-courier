@@ -1,3 +1,4 @@
+import { pathToFileURL } from 'node:url';
 import type { Hex } from 'viem';
 import { HOLD_POINTS, type HoldPoint, type LaneHooks } from '../../courier/check/hooks';
 import { StartupRefused, startService } from '../../courier/startup';
@@ -142,7 +143,11 @@ const hooks: LaneHooks = {
 
 const FORCED_EXIT_MS = 10_000;
 
-startService(process.env, { hooks }).then(
+// A test authority standing in for db/database-ca.pem: the file the setting COURIER_TEST_PINNED_CA names, which only
+// this start file reads. The production start file passes none.
+const pinnedStandIn = (process.env.COURIER_TEST_PINNED_CA ?? '').trim();
+
+startService(process.env, { hooks, ...(pinnedStandIn === '' ? {} : { pinnedAuthority: pathToFileURL(pinnedStandIn) }) }).then(
   (service) => {
     console.log(`courier: listening on port ${service.port}, run ${service.run.id}`);
     const stop = (signal: string) => {

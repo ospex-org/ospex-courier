@@ -3,7 +3,7 @@ import { chainId, createJsonRpc, describeNodeFailure } from '../courier/chain/rp
 import { readSet, SetRefused } from '../courier/chain/set';
 import { createChainReader } from '../courier/chain/snapshot';
 import { readCourierConfig } from '../courier/config';
-import { createStore, openPool, pinnedAuthority } from '../courier/records/store';
+import { createStore, databaseAuthority, openPool } from '../courier/records/store';
 import { clearLane, restoreShut } from '../courier/send/operator';
 
 // The operator's command, one command, run by hand.
@@ -49,7 +49,7 @@ if (!read.ok) {
   process.exit(1);
 }
 const config = read.config;
-const authority = pinnedAuthority(config.databaseCaFile);
+const authority = databaseAuthority(new URL(config.databaseUrl), config.databaseCaFile)?.pem ?? null;
 const store = createStore(openPool(config.databaseUrl, authority), openPool(config.databaseUrl, authority, 1), (l) => console.log(l), openPool(config.databaseUrl, authority, 1));
 const rpc = createJsonRpc(config.rpcUrl);
 try {

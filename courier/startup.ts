@@ -14,7 +14,7 @@ import { readCourierConfig, type CourierConfig } from './config';
 import { BOUNDS, createAddressLimiter, createCounters, TIMEOUTS } from './http/limits';
 import { createRequestHandler } from './http/service';
 import { PublishedListRefused, readPublishedReporters } from './orders/published';
-import { applySchema, createStore, databaseRefusal, missingSchema, openPool, pinnedAuthority, StoreRefused, type Store } from './records/store';
+import { applySchema, authorityLine, createStore, databaseAuthority, databaseRefusal, missingSchema, openPool, StoreRefused, type Store } from './records/store';
 import type { Run } from './records/runs';
 
 // The courier's start-up, in order: the settings, the database and its
@@ -82,6 +82,8 @@ export interface StartupOptions {
   now?: () => Date;
   /** The lane's hold points and test faults. Passed by the tests' start file only; the production start file passes none. */
   hooks?: LaneHooks;
+  /** A test authority standing in for db/database-ca.pem. Passed by the tests' start file only; the production start file passes none. */
+  pinnedAuthority?: URL;
 }
 
 export async function startService(env: Record<string, string | undefined>, options: StartupOptions = {}): Promise<RunningService> {
@@ -103,8 +105,9 @@ export async function startService(env: Record<string, string | undefined>, opti
   // The database.
   let store: Store;
   try {
-    const authority = pinnedAuthority(config.databaseCaFile);
-    store = createStore(openPool(config.databaseUrl, authority), openPool(config.databaseUrl, authority, 1), log, openPool(config.databaseUrl, authority, 1));
+    const authority = databaseAuthority(new URL(config.databaseUrl), config.databaseCaFile, options.pinnedAuthority);
+    store = createStore(openPool(config.databaseUrl, authority?.pem ?? null), openPool(config.databaseUrl, authority?.pem ?? null, 1), log, openPool(config.databaseUrl, authority?.pem ?? null, 1));
+    log(authorityLine(authority));
   } catch (err) {
     throw new StartupRefused(err instanceof StoreRefused ? err.message : 'DATABASE_URL could not be read as a postgres:// URL');
   }
