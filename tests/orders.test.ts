@@ -521,6 +521,38 @@ test("the order's standing on chain: cancelled is CANCELLED; a nonce under the a
   assert.equal(filled.body.code, 'FILLED', JSON.stringify(filled.body));
 });
 
+test("a bet's standing on chain at the door: cancelled is CANCELLED; a nonce under its account's floor is CANCELLED, and one at the floor is taken; expiry at T + 1 is EXPIRED and at T + 2 is taken", async (t) => {
+  // This case's bets wait their turn: a set-up bet of an account of its own holds the lane until the case ends
+  // (tests/support/lanehold.ts), and the stack's courier, started again there, holds the lane.
+  const lane = await holdTheLane(stack, pool);
+  t.after(() => lane.release());
+  const taker = rig.accounts.taker;
+  // A market of its own, at line 2175 of the total, so no earlier case's quote is touched and the bet taken finds none.
+  const market = { scorer: rig.addresses.total, lineTicks: 2_175 };
+  let T = await rig.time();
+  const cancelled: Order = { ...orderOn(rig, taker, { expiry: T + 25n, riskAmount: 10_000n, ...market }), positionType: 1 };
+  await cancelOnChain(rig, taker, cancelled);
+  const c = await postOrder(url(), rig, taker, 'take', cancelled);
+  assert.equal(c.body.code, 'CANCELLED', JSON.stringify(c.body));
+
+  T = await rig.time();
+  const under: Order = { ...orderOn(rig, taker, { expiry: T + 25n, riskAmount: 10_000n, ...market }), positionType: 1 };
+  await raiseFloor(rig, taker, taker.address, under, under.nonce + 1n);
+  const u = await postOrder(url(), rig, taker, 'take', under);
+  assert.equal(u.body.code, 'CANCELLED', JSON.stringify(u.body));
+  T = await rig.time();
+  const atFloor: Order = { ...orderOn(rig, taker, { expiry: T + 25n, riskAmount: 10_000n, ...market, nonce: under.nonce + 1n }), positionType: 1 };
+  const taken = await postOrder(url(), rig, taker, 'take', atFloor);
+  assert.equal(taken.status, 202, JSON.stringify(taken.body));
+
+  // The expiry, exact, for a bet as for a quote.
+  T = await rig.time();
+  const atOne = await postOrder(url(), rig, taker, 'take', { ...orderOn(rig, taker, { expiry: T + 1n, riskAmount: 10_000n, ...market }), positionType: 1 });
+  assert.equal(atOne.body.code, 'EXPIRED', JSON.stringify(atOne.body));
+  const atTwo = await postOrder(url(), rig, taker, 'take', { ...orderOn(rig, taker, { expiry: T + 2n, riskAmount: 10_000n, ...market }), positionType: 1 });
+  assert.equal(atTwo.status, 202, JSON.stringify(atTwo.body));
+});
+
 test('a bet: 202 queued, with no Cross; the cap before the lift refuses 10,100 with the sentence and takes 10,000; the expiry at most 30 seconds past the chain\'s time; two waiting bets an account; a quote is never capped; after the lift 10,100 is taken', async (t) => {
   // Set-up, since bets are checked: this case's bets wait their turn, as before. A set-up bet of an account of its
   // own holds the lane until the case ends (tests/support/lanehold.ts).

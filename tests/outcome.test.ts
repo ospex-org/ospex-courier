@@ -275,6 +275,28 @@ async function finalOnChain(bet: string): Promise<boolean> {
   return block !== null && block.hash.toLowerCase() === f.h.toLowerCase();
 }
 
+// After the pause's count above, which reads every reverted line this file's earlier cases wrote.
+test("a revert with a trace: B's whole USDC balance sent away, at a higher tip, in the Cross's block and before it; reverted, TakerPullRefused, evidence trace, pinned on B for its balance; one hand-off; the lane freed and the next bet sent", async () => {
+  const before = handOffs();
+  let B: HDAccount | null = null;
+  const c = await inOneBlock(async () => {
+    const rows = await pool.query<{ account: string }>(`SELECT o.account FROM orders o JOIN lanes l ON l.held_bet = o.hash`);
+    const who = stack.rig.account(nextAccount - 1);
+    assert.equal(who.address.toLowerCase(), rows.rows[0]?.account.toLowerCase(), "the held bet is the last fresh account's");
+    B = who;
+    const balance = await stack.rig.read<bigint>(stack.rig.addresses.coin, stack.rig.abis.TestCoin as Abi, 'balanceOf', [who.address]);
+    const away = encodeFunctionData({ abi: stack.rig.abis.TestCoin as Abi, functionName: 'transfer', args: [stack.rig.accounts.stranger.address, balance] });
+    await sendFrom(who, stack.rig.addresses.coin, away, 50_000_000_000n);
+  });
+  const r = await final(c.bet);
+  assert.deepEqual([r?.state, r?.revert_reason, r?.revert_evidence], ['reverted', 'TakerPullRefused', 'trace'], JSON.stringify(r));
+  const line = await lineOf(c.bet, 'cross reverted');
+  assert.deepEqual(line?.pinnedOn, [{ account: (B as unknown as HDAccount).address, role: 'bettor', act: 'its USDC balance was too low' }]);
+  assert.equal(handOffs() - before, 1, 'one hand-off');
+  const next = await quoteAndBet();
+  assert.equal((await final(next.bet))?.state, 'confirmed');
+});
+
 test("the final block's read fails twice while a Cross is settled: the Cross stays open and is looked at again, the process goes on taking bets, and the Cross is confirmed at a final block of the chain once the node answers", async () => {
   const before = stops();
   await hooks().arm('after-hand-off', 1);

@@ -87,7 +87,7 @@ export interface HookControl {
     listAsLive?: string[];
     transactionGasCap?: bigint | null;
     unhashBeforeSeal?: boolean;
-    signer?: { substitute?: 'look-alike' | 'earlier' | null; tamper?: 'reorder' | 'swap' | 'gas' | null; envelope?: { to?: string; value?: bigint } | null };
+    signer?: { substitute?: 'look-alike' | 'earlier' | null; tamper?: 'reorder' | 'swap' | 'gas' | null; envelope?: { to?: string; value?: bigint; data?: Hex } | null };
   }): Promise<void>;
   /** What the check observed at the boundary between the candidates and the listing, in order. */
   observed: Array<{ what: 'candidates' | 'walk input'; hashes: string[] }>;
@@ -915,7 +915,7 @@ function control(child: ChildProcess, lines: () => readonly string[]): HookContr
                 ...(f.signer.tamper === undefined ? {} : { tamper: f.signer.tamper }),
                 ...(f.signer.envelope === undefined
                   ? {}
-                  : { envelope: f.signer.envelope === null ? null : { ...(f.signer.envelope.to === undefined ? {} : { to: f.signer.envelope.to }), ...(f.signer.envelope.value === undefined ? {} : { value: f.signer.envelope.value.toString() }) } }),
+                  : { envelope: f.signer.envelope === null ? null : { ...(f.signer.envelope.to === undefined ? {} : { to: f.signer.envelope.to }), ...(f.signer.envelope.value === undefined ? {} : { value: f.signer.envelope.value.toString() }), ...(f.signer.envelope.data === undefined ? {} : { data: f.signer.envelope.data }) } }),
               },
             }),
       }),

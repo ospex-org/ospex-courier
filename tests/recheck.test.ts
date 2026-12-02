@@ -196,6 +196,20 @@ test('a recheck that throws keeps the door shut, and the next one runs on the sc
   }
 });
 
+test("a check whose read of the latest header failed: its line names that read, and what it saw", () => {
+  const saw = 'refused (-32000)';
+  const parts = { relaySenderSlot: REFUSED, overrideTaken: REFUSED, timedCall: REFUSED, finalized: REFUSED, baseFee: REFUSED, tip: REFUSED };
+  const noHeader: NodeCheck = { checkedAt: new Date(0).toISOString(), latest: null, back: null, verdicts: [], ...parts, trace: { ...REFUSED, tried: false }, usable: false };
+  const lines: string[] = [];
+  const clock = Date.parse('2026-12-08T01:31:05.000Z');
+  const gate = createNodeGate(noHeader, { check: async () => aCheck(false), now: () => new Date(clock), log: (l) => lines.push(l), schedule: SHORT });
+  try {
+    assert.equal(lines[0], `courier: the node's check failed (the latest header: ${saw}); it is checked again at ${new Date(clock + 20).toISOString()}, in 0.02 seconds`);
+  } finally {
+    gate.stop();
+  }
+});
+
 test('a recheck that ends after the close is dropped: the gate stays shut and stopped, and no timer is left', async () => {
   // A late pass and a late failure, each held until after the stop that the service's close makes first.
   for (const late of [aCheck(true, 131), aCheck(false, 131)]) {
@@ -465,8 +479,11 @@ test('a recheck that passes takes no lane and starts no run', async () => {
   // Read before the pass: the gate was still waiting after the reads above.
   assert.deepEqual([shut.node.recheck.state, (await statusOf(s)).node.recheck.rechecks], ['waiting', 0]);
   await until(() => statusOf(s), (b) => b.node.recheck.state === 'passed', 15_000, 'the pass');
-  const now = { epoch: (await laneRow(s, db))?.epoch, run: (await statusOf(s)).run?.id, started: (await runStarted(db, run)).length };
-  assert.deepEqual(now, atStart);
+  // Sampled over two seconds after the pass: anything the pass set off without waiting lands in that window.
+  for (const end = Date.now() + 2_000; Date.now() < end; await pause(100)) {
+    const now = { epoch: (await laneRow(s, db))?.epoch, run: (await statusOf(s)).run?.id, started: (await runStarted(db, run)).length };
+    assert.deepEqual(now, atStart);
+  }
   assert.deepEqual(atStart, { epoch: atStart.epoch, run, started: 1 });
 });
 
@@ -627,6 +644,8 @@ test('a passing recheck lifts no hold: the chain unreachable, its condition stil
     allowed = 2;
     await until(() => statusOf(s), (b) => b.node.recheck.state === 'passed', 15_000, 'the pass');
     assert.equal(allowed, 0, "the recheck took both reads let through");
+    // Sampled over two seconds after the pass: anything the pass set off without waiting lands in that window.
+    for (const end = Date.now() + 2_000; Date.now() < end; await pause(100)) assert.deepEqual(await conditions(), opened, 'the condition opened before the pass stays open through it');
     // The chain read still fails, and the condition is the one opened before the pass, still open.
     const again = await get(s.courier.url, `/v1/book?gameId=${s.rig.gameId}`);
     assert.equal(again.status, 503, JSON.stringify(again.body));

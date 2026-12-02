@@ -18,8 +18,11 @@ interface SignerFault {
   substitute?: 'look-alike' | 'earlier' | null;
   /** Try to change the sealed send in place before the signer reads it: its listed quotes reordered, one swapped for another, its gas. */
   tamper?: 'reorder' | 'swap' | 'gas' | null;
-  /** The envelope's target or value, changed inside the signing path with every other input valid. */
-  envelope?: { to?: string; value?: string } | null;
+  /**
+   * The envelope's target, value or selector, changed inside the signing path with every other input valid. `data` is
+   * a selector, four bytes, put in place of the call's own; the call's arguments are kept.
+   */
+  envelope?: { to?: string; value?: string; data?: string } | null;
 }
 
 type Message =
@@ -133,7 +136,12 @@ const hooks: LaneHooks = {
     envelope: (e) => {
       const f = signerFault.envelope;
       if (f === undefined || f === null) return e;
-      return { ...e, ...(f.to === undefined ? {} : { to: f.to as `0x${string}` }), ...(f.value === undefined ? {} : { value: BigInt(f.value) }) };
+      return {
+        ...e,
+        ...(f.to === undefined ? {} : { to: f.to as `0x${string}` }),
+        ...(f.value === undefined ? {} : { value: BigInt(f.value) }),
+        ...(f.data === undefined ? {} : { data: `${f.data}${e.data.slice(10)}` as `0x${string}` }),
+      };
     },
     // Every signed attempt, at once: its bytes go to the test over the channel, never to the process's output, beside
     // the fields of the sealed send the signer was handed for it, read as it signs.

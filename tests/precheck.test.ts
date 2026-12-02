@@ -1498,6 +1498,31 @@ test('NO_DEPTH and ONLY_YOUR_OWN_QUOTES, each with its sentence: a bet with no q
   );
 });
 
+test("the same bet with its own quote still present and a second funded, registered account's eligible quote beside it fills only against the other account", async () => {
+  const market = ownMarket();
+  const B = await freshAccount();
+  const M = await freshAccount();
+  // The bettor's own quote first, so the book's order would list it first, and the other account's at the same price.
+  const own = await quoteOn(B, market, { oddsTick: 200 });
+  const other = await quoteOn(M, market, { oddsTick: 200 });
+  const before = { B: await balanceOf(B.address), M: await balanceOf(M.address) };
+  const bet = await betOn(B, market, { oddsTick: 200 });
+  const record = await judged(bet.hash);
+  assert.equal(record.state, 'confirmed', JSON.stringify(record));
+  // One leg, the other account's quote; the bettor's own quote is in no leg.
+  assert.deepEqual(legsOf(record), [other.hash.toLowerCase()]);
+  assert.ok(!legsOf(record).includes(own.hash.toLowerCase()), 'no leg is the bettor\'s own quote');
+  // The coin moved by the receipt's pulls, from the bettor and the other account only, and by nothing else.
+  const pulls = pullsOf(record);
+  assert.deepEqual(Object.keys(pulls).sort(), [B.address.toLowerCase(), M.address.toLowerCase()].sort(), JSON.stringify(pulls));
+  assert.deepEqual(
+    { B: before.B - (await balanceOf(B.address)), M: before.M - (await balanceOf(M.address)) },
+    { B: BigInt(pulls[B.address.toLowerCase()] as string), M: BigInt(pulls[M.address.toLowerCase()] as string) },
+  );
+  // No self-leg anywhere in the bet's lines.
+  assert.ok(!JSON.stringify(await linesOf(bet.hash)).includes('SelfLeg'), 'no self-leg in the bet\'s lines');
+});
+
 test("NOT_ENOUGH_DEPTH, and the minimum's two edges: a bet of 10,000 with a minimum of 9,900 against 5,000 of depth is refused with what fills and what it asks; the same bet with 9,900 filled on chain fills its last 100, ready; a quote of 10,000 with a minimum of 9,900 and 100 left is listed for its last 100", async () => {
   const market = ownMarket();
   await quoteOn(await freshAccount(), market, { oddsTick: 200, riskAmount: 5_000n });
@@ -1926,6 +1951,18 @@ test('a cancel on chain between a quote\'s post and the bet: the quote is not li
   assert.deepEqual(rows[0], { ended: 'cancelled', ended_block: v.n });
   const page = await get(url(), `/v1/book?gameId=${rig.gameId}&scorer=${market.scorer}&lineTicks=${market.lineTicks}&side=A`);
   assert.deepEqual(((page.body.sides as Record<string, { quotes: unknown[] }>).A?.quotes ?? []).length, 0);
+});
+
+test("a floor raised on chain between a quote's post and the bet: the quote is not listed, and it is marked cancelled at the check's block", async () => {
+  const market = ownMarket();
+  const M = await freshAccount();
+  const q = await quoteOn(M, market);
+  await raiseFloor(rig, M, M.address, q.order, q.order.nonce + 1n);
+  const record = await judged((await betOn(await freshAccount(), market)).hash);
+  const v = verdictOf(record);
+  assert.equal(v.code, 'NO_DEPTH', JSON.stringify(record));
+  const { rows } = await pool.query<{ ended: string; ended_block: string }>('SELECT ended, ended_block::text FROM orders WHERE hash = $1', [q.hash.toLowerCase()]);
+  assert.deepEqual(rows[0], { ended: 'cancelled', ended_block: v.n });
 });
 
 test("an agent's bet and its grant at H: the grant ending at T + 1 is GRANT_GONE; ending at T + 2 the bet is checked; and a grant that reads otherwise at H (the chain taken back and the grant made again to another agent) refuses the bet with the grant's own code, while a quote under such a grant is not listed and not marked", async () => {

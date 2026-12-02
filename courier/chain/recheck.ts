@@ -36,7 +36,9 @@ export interface NodeGate {
 
 /** The line written after a failed check, the start's or a recheck's. */
 function failedLine(check: NodeCheck | null, thrown: unknown, nextAt: Date, delayMs: number): string {
-  const first = check === null ? null : firstFailedRequired(check);
+  // With no latest header, nothing else was asked: every part holds the header read's own failure, so the line names
+  // the read that failed.
+  const first = check === null ? null : check.latest === null ? { part: 'the latest header', saw: check.relaySenderSlot.saw } : firstFailedRequired(check);
   const what = first !== null ? `${first.part}: ${first.saw}` : `the check: ${thrown instanceof Error ? thrown.name : typeof thrown}`;
   return `courier: the node's check failed (${what}); it is checked again at ${nextAt.toISOString()}, in ${delayMs / 1000} seconds`;
 }

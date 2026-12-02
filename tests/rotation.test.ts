@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { after, before, beforeEach, test } from 'node:test';
-import { encodeFunctionData, type Abi } from 'viem';
+import { encodeFunctionData, toFunctionSelector, type Abi } from 'viem';
 import type { HDAccount } from 'viem/accounts';
 import pg from 'pg';
 import { RELAY_SENDER_SLOT } from '../courier/chain/abi';
 import { startHookedCourier, type CourierProcess, type HookControl } from './support/courier';
 import { testKeystoreFor } from './support/keystore';
-import { orderOn, postOrder as postOrderFrom, type Order } from './support/orders';
+import { orderOn, postOrder as postOrderFrom, sign, type Order } from './support/orders';
 import { closeEach } from './support/close';
 import { startStack, type Stack } from './support/stack';
 import { postStop as postStopFrom, resultsOf, stopMessage } from './support/stops';
@@ -121,6 +121,9 @@ async function stopAll(): Promise<void> {
   for (const c of extra) await c.stop();
   extra = [];
 }
+
+/** Whether an account has registered the relay as its courier on the matching contract. */
+const isCourier = (who: HDAccount) => stack.rig.read<boolean>(stack.rig.addresses.matching, stack.rig.abis.OspexMatching as Abi, 'isCourier', [who.address, stack.rig.addresses.relay]);
 
 const shutLine = async (key: string) => (await pool.query<{ shut_line: string | null }>('SELECT shut_line::text AS shut_line FROM lanes WHERE sender = $1', [key.toLowerCase()])).rows[0]?.shut_line ?? null;
 
@@ -295,6 +298,77 @@ test("a rotation through the rig's timelock, with its delay: the old key's Cross
     withheld.stop();
     stack.proxy.setFinal(null);
     stack.proxy.finalFollows(1n);
+    await stopAll();
+  }
+});
+
+test('an account registered before a delayed rotation fills after it, its registration unchanged', async () => {
+  // A quote's account and a bettor, both registered before the rotation is scheduled: an account registers the relay,
+  // never the key that sends for it.
+  const M = await fresh();
+  const B = await fresh();
+  const atStart = { M: await isCourier(M), B: await isCourier(B) };
+  assert.deepEqual(atStart, { M: true, B: true });
+  const K2 = stack.rig.account(36);
+  await stack.rig.rpc('anvil_setBalance', [K2.address, '0x56bc75e2d63100000']);
+  const setSender = encodeFunctionData({ abi: stack.rig.abis.OspexCourierRelay as Abi, functionName: 'setSender', args: [K2.address] });
+  // Early execution refused: the same call scheduled, and executed before its delay has passed, is refused, and the
+  // relay's sender stands.
+  const timelockAbi = stack.rig.abis.TimelockController as Abi;
+  const zero = `0x${'0'.repeat(64)}` as `0x${string}`;
+  const salt = `0x${'e7'.repeat(32)}` as `0x${string}`;
+  const senderBefore = await stack.rig.read<string>(stack.rig.addresses.relay, stack.rig.abis.OspexCourierRelay as Abi, 's_sender');
+  const delay = await stack.rig.read<bigint>(stack.rig.addresses.timelock, timelockAbi, 'getMinDelay');
+  assert.ok(delay > 0n, 'the timelock has a delay');
+  await stack.rig.write(stack.rig.accounts.timelockKey, stack.rig.addresses.timelock, timelockAbi, 'schedule', [stack.rig.addresses.relay, 0n, setSender, zero, salt, delay]);
+  await assert.rejects(stack.rig.write(stack.rig.accounts.stranger, stack.rig.addresses.timelock, timelockAbi, 'execute', [stack.rig.addresses.relay, 0n, setSender, zero, salt]));
+  assert.equal(await stack.rig.read<string>(stack.rig.addresses.relay, stack.rig.abis.OspexCourierRelay as Abi, 's_sender'), senderBefore, 'the sender stands before the delay');
+  // The rotation as it runs live: scheduled through the timelock, its delay passed, executed.
+  await stack.rig.throughTimelock(stack.rig.addresses.relay, setSender);
+  assert.equal((await stack.rig.read<string>(stack.rig.addresses.relay, stack.rig.abis.OspexCourierRelay as Abi, 's_sender')).toLowerCase(), K2.address.toLowerCase(), "the relay's sender is the new key");
+  // Neither key calls the matching contract directly: an account registers the relay, never a key, so the old key and
+  // the new are each refused as no courier of the bettor's, with the bet and the quote signed and otherwise valid.
+  {
+    const market = { scorer: stack.rig.addresses.spread, lineTicks: -5_115 };
+    const T = await stack.rig.time();
+    const q: Order = { ...orderOn(stack.rig, M, { expiry: T + 3_000n, oddsTick: 204, riskAmount: 19_200n, ...market }), positionType: 0 };
+    const b: Order = { ...orderOn(stack.rig, B, { expiry: T + 30n, oddsTick: 196, riskAmount: 10_000n, ...market }), positionType: 1 };
+    const taking = { order: b, signature: await sign(B, b, 31337, stack.rig.addresses.matching) };
+    const resting = [{ order: q, signature: await sign(M, q, 31337, stack.rig.addresses.matching) }];
+    // The refusal by its selector and its two addresses, the bettor's and the caller's, each a 32-byte word.
+    const notCourier = toFunctionSelector('OspexMatching__SenderNotCourier(address,address)');
+    const word = (a: string) => `${'0'.repeat(24)}${a.slice(2).toLowerCase()}`;
+    for (const [name, key] of [['the old key', stack.rig.accounts.sender], ['the new key', K2]] as const) {
+      await assert.rejects(
+        stack.rig.write(key, stack.rig.addresses.matching, stack.rig.abis.OspexMatching as Abi, 'cross', [taking, resting]),
+        (err: Error) => err.message.includes(`${notCourier}: ${word(B.address)}${word(key.address)}`),
+        `${name}, directly`,
+      );
+    }
+  }
+  await stopAll();
+  const k2 = await startHookedCourier(envFor(K2));
+  extra.push(k2);
+  current = () => k2.url;
+  try {
+    // A market of the case's own: the bet fills against this case's quote and no earlier case's.
+    const market = { scorer: stack.rig.addresses.spread, lineTicks: -5_105 };
+    const T = await stack.rig.time();
+    const q: Order = { ...orderOn(stack.rig, M, { expiry: T + 3_000n, oddsTick: 204, riskAmount: 19_200n, ...market }), positionType: 0 };
+    const posted = await postOrder(current(), stack.rig, M, 'rest', q);
+    assert.equal(posted.status, 201, JSON.stringify(posted.body));
+    const before = { s: signed(), h: handOffs() };
+    const b: Order = { ...orderOn(stack.rig, B, { expiry: T + 30n, oddsTick: 196, riskAmount: 10_000n, ...market }), positionType: 1 };
+    const taken = await postOrder(current(), stack.rig, B, 'take', b);
+    assert.equal(taken.status, 202, JSON.stringify(taken.body));
+    const row = await until(() => cross(taken.body.orderHash as string), (c) => c !== null && FINAL.includes(c.state), 90_000, 'the bet sent by the new key');
+    assert.equal(row?.state, 'confirmed', JSON.stringify(row));
+    assert.deepEqual({ s: signed() - before.s, h: handOffs() - before.h }, { s: 1, h: 1 });
+    const tx = (await stack.rig.rpc('eth_getTransactionByHash', [row?.tx_hash])) as { from: string };
+    assert.equal(tx.from.toLowerCase(), K2.address.toLowerCase(), 'sent by the new key');
+    // Neither account registered again, and neither registration changed.
+    assert.deepEqual({ M: await isCourier(M), B: await isCourier(B) }, atStart);
+  } finally {
     await stopAll();
   }
 });

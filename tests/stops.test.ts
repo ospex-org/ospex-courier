@@ -1147,6 +1147,30 @@ test("6. the forged and the stranger's: a stop is taken on no signature but the 
   assert.deepEqual(await everything(), stood);
 });
 
+test("a forged stop of a waiting bet: a stranger's key over a message naming the bet is BAD_SIGNATURE, nothing is written and the bet still waits; the bettor's own signature then stops it", async (t) => {
+  // This case's bet waits its turn: a set-up bet of an account of its own holds the lane until the case ends.
+  const lane = await holdTheLane(stack, pool);
+  t.after(() => lane.release());
+  const from = at(97);
+  const who = await freshAccount();
+  const stranger = await freshAccount(false);
+  const market = freshMarket();
+  const T = await rig.time();
+  const betOrder = orderOn(rig, who, { expiry: T + 25n, riskAmount: 10_000n, positionType: 1, ...market });
+  const posted = await postOrder(url(), rig, who, 'take', betOrder, from);
+  assert.equal(posted.status, 202, JSON.stringify(posted.body));
+  const message = stopMessage(who.address, [posted.body.orderHash as Hex]);
+  const before_ = await everything();
+  const forged = await sendStop(url(), stopBody(message, await signStop(stranger, message, 31337, rig.addresses.relay)), from);
+  assert.deepEqual({ status: forged.status, code: forged.body.code, results: forged.body.results }, { status: 422, code: 'BAD_SIGNATURE', results: undefined }, JSON.stringify(forged.body));
+  assert.deepEqual(await everything(), before_, 'nothing written and no budget row touched');
+  assert.equal(await betsWaiting(who.address), 1, 'the bet still waits its turn');
+  // The control: the bettor's own signature stops it, and it leaves the queue.
+  const stopped = await postStop(url(), rig, who, message, undefined, from);
+  assert.deepEqual(outcomes(stopped), ['stopped'], JSON.stringify(stopped.body));
+  assert.equal(await betsWaiting(who.address), 0, 'the bet has left the queue');
+});
+
 // ──────────────────────────── 7: the agent's stop ────────────────────────────
 
 const CAP = 5_000_000n;
