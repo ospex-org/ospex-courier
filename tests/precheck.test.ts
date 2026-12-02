@@ -1872,6 +1872,31 @@ test("the game at H, each with its sentence: a game scored between the bet's pos
   assert.deepEqual({ state: noStart.state, code: v3.code, error: v3.error }, { state: 'refused', code: 'NO_WRITTEN_START', error: `At block ${v3.n}, game ${unstarted} has no written start yet; the courier carries a game once its start is written. Nothing was sent.` });
 });
 
+test("a set whose games copy two reporters, both on the published list: a bet is taken at the check", async () => {
+  const two = await startStack('precheck_reporters', { hooked: true, reporters: 2 });
+  two.proxy.finalFollows(0n);
+  try {
+    const r = two.rig;
+    assert.equal(r.addresses.reporters.length, 2);
+    const M = r.account(40);
+    const B = r.account(41);
+    await r.fund(M);
+    await r.fund(B);
+    const T = await r.time();
+    const market = { scorer: r.addresses.spread, lineTicks: -65 };
+    const q: Order = { ...orderOn(r, M, { expiry: T + 600n, oddsTick: 200, riskAmount: 100_000n, ...market }), positionType: 0 };
+    assert.equal((await postOrder(two.courier.url, r, M, 'rest', q)).status, 201);
+    const bet: Order = { ...orderOn(r, B, { expiry: T + 25n, oddsTick: 200, riskAmount: 10_000n, ...market }), positionType: 1 };
+    const posted = await postOrder(two.courier.url, r, B, 'take', bet);
+    assert.equal(posted.status, 202, JSON.stringify(posted.body));
+    const record = await judged(posted.body.orderHash as string, two.courier.url);
+    // Taken at the check, sent and mined: the game's two reporters are the published list at H.
+    assert.equal(record.state, 'confirmed', JSON.stringify(record));
+  } finally {
+    await two.close();
+  }
+});
+
 test("the game's reporters at H: a bet admitted by a courier whose published list names the game's reporter, then checked by one started on a list that names another, is REPORTERS_NOT_THE_PUBLISHED_LIST, with its sentence", async () => {
   // The stack's courier holds a set-up bet, so the bet under test waits; then it is stopped there, and a courier on
   // another published list takes the lane and checks both.

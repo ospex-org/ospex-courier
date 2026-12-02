@@ -74,6 +74,8 @@ export interface Rig {
     timelock: Address;
     coin: Address;
     reporter: Address;
+    /** Every first-n reporter the games set approves, in order: the reporter, and a second where the rig is asked for two. */
+    reporters: Address[];
     games: Address;
     core: Address;
     markets: Address;
@@ -184,7 +186,7 @@ async function startAnvil(genesisTime?: bigint, keptStates?: number): Promise<Ch
  * `keptStates` keeps the state at only that many of the latest blocks, every block and receipt still kept: for a chain
  * that must grow by a day of blocks inside a test's time.
  */
-export async function startRig(options: { genesisTime?: bigint; coin?: 'TestCoin' | 'RefusingCoin' | 'FalseCoin'; blockTime?: number; keptStates?: number } = {}): Promise<Rig> {
+export async function startRig(options: { genesisTime?: bigint; coin?: 'TestCoin' | 'RefusingCoin' | 'FalseCoin'; blockTime?: number; keptStates?: number; reporters?: 1 | 2 } = {}): Promise<Rig> {
   const anvil = await startAnvil(options.genesisTime, options.keptStates);
   const url = `http://127.0.0.1:${anvil.port}`;
   const transport = http(url, { retryCount: 0 });
@@ -268,12 +270,16 @@ export async function startRig(options: { genesisTime?: bigint; coin?: 'TestCoin
   const coin = await deploy(accounts.deployer, 'CoinFixtures.sol', coinName);
   if (coinName !== 'TestCoin') abis.TestCoin = abis[coinName] as Abi;
   // The reporter needs the games address at its own deploy, and the games set needs the reporter's: predict the
-  // games address from the deployer's nonce, as the deploy script will.
+  // games address from the deployer's nonce, as the deploy script will. Where the rig is asked for two first-n
+  // reporters, the second is deployed after the first, and every game copies both.
+  const reporterCount = options.reporters ?? 1;
   const nonce = await publicClient.getTransactionCount({ address: accounts.deployer.address });
-  const predictedGames = getContractAddress({ from: accounts.deployer.address, nonce: BigInt(nonce + 1) });
+  const predictedGames = getContractAddress({ from: accounts.deployer.address, nonce: BigInt(nonce + reporterCount) });
   const reporter = await deploy(accounts.deployer, 'GamesBase.sol', 'MockReporter', [predictedGames]);
-  const reporterCode = await publicClient.getCode({ address: reporter });
-  const games = await deploy(accounts.deployer, 'OspexGames.sol', 'OspexGames', [timelock, coin, TERMS, [reporter], [1], [keccak256(reporterCode ?? '0x')]]);
+  const reporters = [reporter];
+  if (reporterCount === 2) reporters.push(await deploy(accounts.deployer, 'GamesBase.sol', 'MockReporter', [predictedGames]));
+  const reporterHashes = await Promise.all(reporters.map(async (r) => keccak256((await publicClient.getCode({ address: r })) ?? '0x')));
+  const games = await deploy(accounts.deployer, 'OspexGames.sol', 'OspexGames', [timelock, coin, TERMS, reporters, reporters.map(() => 1), reporterHashes]);
   if (games.toLowerCase() !== predictedGames.toLowerCase()) throw new Error('the games set did not land at its predicted address');
 
   // The betting set: the core with the games set and the coin, the six modules on the core, bootstrapped under
@@ -369,7 +375,7 @@ export async function startRig(options: { genesisTime?: bigint; coin?: 'TestCoin
     anvil,
     publicClient,
     accounts,
-    addresses: { timelock, coin, reporter, games, core, markets, positions, matching, moneyline, spread, total, relay, otherRelay, signpost },
+    addresses: { timelock, coin, reporter, reporters, games, core, markets, positions, matching, moneyline, spread, total, relay, otherRelay, signpost },
     bettingEntryId,
     gameId,
     abis,

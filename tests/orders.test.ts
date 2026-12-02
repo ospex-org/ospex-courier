@@ -3,10 +3,11 @@ import { readFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { after, before, test } from 'node:test';
 import pg from 'pg';
-import { decodeFunctionData, decodeFunctionResult, encodeAbiParameters, encodeFunctionData, encodeFunctionResult, hashTypedData, keccak256, recoverTypedDataAddress, toBytes, type Abi, type Address, type Hex } from 'viem';
+import { decodeFunctionData, decodeFunctionResult, encodeAbiParameters, encodeFunctionData, encodeFunctionResult, getAddress, hashTypedData, keccak256, recoverTypedDataAddress, toBytes, type Abi, type Address, type Hex } from 'viem';
 import type { HDAccount } from 'viem/accounts';
 import { MATCHING_ABI, MULTICALL_ABI, MULTICALL_ADDRESS } from '../courier/chain/abi';
 import { floorKey, grantKey, type QuotesRead } from '../courier/chain/reads';
+import { isPublishedList, readPublishedReporters } from '../courier/orders/published';
 import { isChainSignature, orderHash, orderSigner, splitNonce } from '../courier/orders/order';
 import { quoteEnd } from '../courier/orders/standing';
 import { stopHash, stopSigner, STOP_TYPES } from '../courier/orders/stop';
@@ -475,6 +476,59 @@ test('the game rule: not a game is UNKNOWN_GAME; no written start is NO_WRITTEN_
   assert.equal((await postOrder(url(), rig, maker, 'rest', orderOn(rig, maker, { expiry: T + 600n, oddsTick: 177 }))).status, 201);
   const restored = (await pool.query('SELECT reporters_published FROM games WHERE game_id = $1', [rig.gameId.toString()])).rows[0] as Record<string, unknown>;
   assert.equal(restored.reporters_published, true);
+});
+
+/**
+ * The two reporters that game 431 of the games set on Polygon holds at finalized block 98310642, hash
+ * 0x6f7aa936485328e8113a83d9bd63188ba5eac66dcc3541be8924f7a32e789fb6, read on chain: written here as read, and never
+ * derived from the list under test or from the rig's.
+ */
+const GAME_431_REPORTERS: Address[] = ['0x2Fa61B65Cd1CC04b2B910fB665FCc48237561c01', '0x4FAAE0DD3882F95D464BFf85441EA0946D3a6937'];
+
+test("the repository's published list accepts finalized game 431's two reporters", () => {
+  assert.equal(isPublishedList(GAME_431_REPORTERS, readPublishedReporters()), true, 'the repository list must admit game 431 at block 98310642');
+});
+
+test('a set whose games copy two reporters: both on the list, with a written start, pass the game gate, the status serves both, and the two in the other order pass too; a list missing one, with one more, with one swapped for another, or naming one twice, carries no game', async () => {
+  const two = await startStack('orders_reporters', { reporters: 2 });
+  try {
+    const r = two.rig;
+    assert.equal(r.addresses.reporters.length, 2);
+    // Checksummed, as the list is read and served.
+    const [first, second] = r.addresses.reporters.map((a) => getAddress(a)) as [Address, Address];
+    const maker = r.accounts.maker;
+    const T = await r.time();
+    // Every other prerequisite valid: the same order, at each courier, differs only in the list the courier holds.
+    const quote = (fields: Partial<Order> = {}) => orderOn(r, maker, { expiry: T + 600n, ...fields });
+    const status = await get(two.courier.url, '/v1/status');
+    assert.deepEqual((status.body.published as { reporters: string[] }).reporters, [first, second]);
+    const both = await postOrder(two.courier.url, r, maker, 'rest', quote({ oddsTick: 201 }));
+    assert.equal(both.status, 201, JSON.stringify(both.body));
+    // Each list at a courier of its own, beside the stack's, on the same database and chain.
+    const lists: Array<{ name: string; list: Address[]; carried: boolean }> = [
+      { name: 'the two in the other order', list: [second, first], carried: true },
+      { name: 'one missing', list: [first], carried: false },
+      { name: 'one more', list: [first, second, r.accounts.stranger.address], carried: false },
+      { name: 'one swapped for another', list: [first, r.accounts.stranger.address], carried: false },
+    ];
+    let tick = 202;
+    for (const { name, list, carried } of lists) {
+      const courier = await startCourier({ ...two.env, PUBLISHED_REPORTERS_FILE: publishedList(list) });
+      try {
+        const posted = await postOrder(courier.url, r, maker, 'rest', quote({ oddsTick: tick++ }));
+        if (carried) assert.equal(posted.status, 201, `${name}: ${JSON.stringify(posted.body)}`);
+        else assert.deepEqual({ status: posted.status, code: posted.body.code }, { status: 422, code: 'REPORTERS_NOT_THE_PUBLISHED_LIST' }, `${name}: ${JSON.stringify(posted.body)}`);
+      } finally {
+        await courier.stop();
+      }
+    }
+    // A list naming one twice is refused at the read, before any game is judged against it.
+    assert.throws(() => readPublishedReporters(publishedList([first, first])), /names .* twice/);
+    // A game's list with one named twice is not the list.
+    assert.equal(isPublishedList([first, first], [first, second]), false);
+  } finally {
+    await two.close();
+  }
 });
 
 test("the order's standing on chain: cancelled is CANCELLED; a nonce under the account's floor is CANCELLED and one at the floor is taken; expiry at T + 1 is EXPIRED and at T + 2 is taken, with no margin; a quote the chain shows filled is FILLED", async () => {

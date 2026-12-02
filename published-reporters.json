@@ -1,7 +1,8 @@
 {
   "what": "The published list of reporters: the courier carries a game only when its reporters are exactly this list. It is a file in this repository, changed by a reviewed commit, and is never read from the chain's approved list.",
   "reporters": [
-    "0x2Fa61B65Cd1CC04b2B910fB665FCc48237561c01"
+    "0x2Fa61B65Cd1CC04b2B910fB665FCc48237561c01",
+    "0x4FAAE0DD3882F95D464BFf85441EA0946D3a6937"
   ],
-  "note": "One address today: the reporter the games set on Polygon holds for every game it has created, as read on chain in November 2026. The build that reads this file against a game's reporters is the orders build; this build ships the list."
+  "note": "The games set on Polygon, 0x1b424d0dDB5C4aa4551845898093ae8D58052fD3, approves both as FirstN reporters: the first for the games workflow osgames, the second for osgames2, the games workflow with the run-line, approved on 12 November 2026 in transaction 0xd86d5b1572154bc8958603427c7a51c87525998af143d450c4c1a932dce47dab. Both were read on chain at finalized block 98310642, hash 0x6f7aa936485328e8113a83d9bd63188ba5eac66dcc3541be8924f7a32e789fb6, on 2 December 2026 (UTC). The two workflows' specs are public: https://github.com/ospex-org/ospex-cre/blob/faf8a114a8dcf73a7286ac11e58e55b8ec198801/BUILD.md. A game holds the reporters approved when it was created, so a game created before 12 November holds the first alone, and the courier does not carry it. This is the courier's reviewed list, not a live copy of the chain's."
 }
