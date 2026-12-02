@@ -357,7 +357,7 @@ export const OPEN_CROSS_STATES = ['signed', 'handing off', 'sent', 'pending', 'u
 const SAVED_LANES_SQL = `SELECT sender, verified_nonce_to::text AS nonce_to, verified_block_number::text AS w_number, verified_block_hash AS w_hash
   FROM lanes ORDER BY lanes.sender`;
 
-const SAVED_CROSSES_SQL = `SELECT c.bet_hash, c.state, c.block_number::text AS h_number, c.block_hash AS h_hash, c.tx_hash,
+const SAVED_CROSSES_SQL = `SELECT c.bet_hash, c.state, c.sender, c.nonce::text AS nonce, c.block_number::text AS h_number, c.block_hash AS h_hash, c.tx_hash,
   c.receipt_block_number::text AS receipt_number, c.receipt_block_hash AS receipt_hash,
   c.final_block_number::text AS final_number, c.final_block_hash AS final_hash, c.replaced_by, c.replaced_by_ours,
   c.recorded -> 'replacedByBlock' ->> 'number' AS replaced_number, c.recorded -> 'replacedByBlock' ->> 'hash' AS replaced_hash,
@@ -381,32 +381,54 @@ export interface SavedTransaction {
   requiredBy: string[];
 }
 
+/** An expired unmined Cross at or above its lane's watermark, which reconciliation reads again where its nonce is used at the final block. */
+export interface SavedExpired {
+  sender: Address;
+  nonce: bigint;
+  tx: Hex;
+  requiredBy: string[];
+}
+
+/** A saved anchor that did not hold, or two saved records that disagree, with the saved records that need it. */
+export interface SavedFault {
+  what: string;
+  requiredBy: string[];
+  why: string;
+}
+
 export interface SavedAnchors {
   heights: SavedAnchor[];
   transactions: SavedTransaction[];
+  expired: SavedExpired[];
+  /** One hash saved at more than one number, or one transaction saved in more than one block: never one anchor. */
+  conflicts: SavedFault[];
   snapshot: string;
 }
 
 /**
  * The anchors in the rows one snapshot read, each with the saved records that need it: each lane's watermark; every
- * anchor and transaction of a Cross not yet at an outcome; and, for a Cross at or above its lane's watermark that is
- * at one, the block that explains its nonce and the transaction in it. A Cross that explains no nonce, not sent,
- * expired unmined or replaced by another of the courier's own, needs none; nor does one below the watermark.
+ * anchor and transaction of a Cross not yet at an outcome; for a Cross at or above its lane's watermark that is at one,
+ * the block that explains its nonce and the transaction in it; and an expired unmined Cross at or above it, whose
+ * receipt reconciliation reads again where its nonce is used. A Cross not sent, or replaced by another of the
+ * courier's own, needs none; nor does one below the watermark. Only one number and hash, or one transaction and its
+ * whole block, saved alike, is one anchor; records that disagree are a conflict.
  */
 export function savedInventory(lanes: ReadonlyArray<Record<string, unknown>>, crosses: ReadonlyArray<Record<string, unknown>>, snapshot: string): SavedAnchors {
   const heights = new Map<string, SavedAnchor>();
   const transactions = new Map<string, SavedTransaction>();
+  const expired: SavedExpired[] = [];
   const named = (n: unknown, h: unknown): { number: bigint; hash: Hex } | null =>
     typeof n === 'string' && /^[0-9]+$/.test(n) && typeof h === 'string' && HASH.test(h) ? { number: BigInt(n), hash: h.toLowerCase() as Hex } : null;
   const height = (b: { number: bigint; hash: Hex } | null, by: string) => {
     if (b === null) return;
-    const seen = heights.get(b.hash) ?? { ...b, requiredBy: [] };
+    const key = `${b.number} ${b.hash}`;
+    const seen = heights.get(key) ?? { ...b, requiredBy: [] };
     seen.requiredBy.push(by);
-    heights.set(b.hash, seen);
+    heights.set(key, seen);
   };
   const transaction = (t: unknown, block: { number: bigint; hash: Hex } | null, by: string) => {
     if (typeof t !== 'string' || !HASH.test(t)) return;
-    const key = `${t.toLowerCase()} ${block?.hash ?? 'no block'}`;
+    const key = `${t.toLowerCase()} ${block === null ? 'no block' : `${block.number} ${block.hash}`}`;
     const seen = transactions.get(key) ?? { hash: t.toLowerCase() as Hex, block, requiredBy: [] };
     seen.requiredBy.push(by);
     transactions.set(key, seen);
@@ -429,9 +451,22 @@ export function savedInventory(lanes: ReadonlyArray<Record<string, unknown>>, cr
     } else if (c.state === 'replaced' && c.replaced_by_ours === false && replacedAt !== null) {
       height(replacedAt, `${by}: the block that explains its nonce`);
       transaction(c.replaced_by, replacedAt, `${by}: the transaction that took its nonce`);
+    } else if (c.state === 'expired unmined' && typeof c.tx_hash === 'string' && HASH.test(c.tx_hash) && typeof c.nonce === 'string' && /^[0-9]+$/.test(c.nonce) && typeof c.sender === 'string' && isAddress(c.sender)) {
+      expired.push({ sender: c.sender as Address, nonce: BigInt(c.nonce), tx: c.tx_hash.toLowerCase() as Hex, requiredBy: [`${by}: its receipt, read again where its nonce is used`] });
     }
   }
-  return { heights: [...heights.values()], transactions: [...transactions.values()], snapshot };
+  const conflicts: SavedFault[] = [];
+  const atHash = new Map<string, SavedAnchor[]>();
+  for (const h of heights.values()) atHash.set(h.hash, [...(atHash.get(h.hash) ?? []), h]);
+  for (const [hash, at] of atHash) {
+    if (at.length > 1) conflicts.push({ what: `block ${hash}`, requiredBy: at.flatMap((h) => h.requiredBy), why: `saved at more than one number: ${at.map((h) => h.number).join(', ')}` });
+  }
+  const inBlocks = new Map<string, SavedTransaction[]>();
+  for (const t of transactions.values()) if (t.block !== null) inBlocks.set(t.hash, [...(inBlocks.get(t.hash) ?? []), t]);
+  for (const [hash, at] of inBlocks) {
+    if (at.length > 1) conflicts.push({ what: `transaction ${hash}`, requiredBy: at.flatMap((t) => t.requiredBy), why: `saved in more than one block: ${at.map((t) => `${t.block?.number} ${t.block?.hash}`).join(', ')}` });
+  }
+  return { heights: [...heights.values()], transactions: [...transactions.values()], expired, conflicts, snapshot };
 }
 
 /** The anchors, in one read-only snapshot of the database: every lane and every Cross that bears on them, never a newest few. */
@@ -455,9 +490,9 @@ export async function readSavedAnchors(database: { url: string; caFile: string |
 /**
  * Why a saved transaction does not hold together on the node, or null where it does: the transaction by its hash and
  * its receipt, each of that hash and naming one block; the block its record names, where one does; and the chain's
- * block at that number, which `canonical` reads, being that block.
+ * block at that number, which `canonical` reads, being that block, answered at that number.
  */
-export async function savedTransactionFault(rpc: JsonRpc, t: SavedTransaction, canonical: (number: bigint) => Promise<Hex | null>): Promise<string | null> {
+export async function savedTransactionFault(rpc: JsonRpc, t: SavedTransaction, canonical: (number: bigint) => Promise<{ number: bigint; hash: Hex } | null>): Promise<string | null> {
   const tx = await transactionOf(rpc, t.hash);
   if (tx === null) return 'no transaction of its hash';
   if (tx.hash.toLowerCase() !== t.hash.toLowerCase()) return 'the transaction answered has another hash';
@@ -468,7 +503,23 @@ export async function savedTransactionFault(rpc: JsonRpc, t: SavedTransaction, c
   if (receipt.blockNumber !== tx.block.number || receipt.blockHash.toLowerCase() !== tx.block.hash.toLowerCase()) return 'its transaction and its receipt name different blocks';
   if (t.block !== null && (t.block.number !== receipt.blockNumber || t.block.hash.toLowerCase() !== receipt.blockHash.toLowerCase())) return 'its receipt is not in the block its record names';
   const atNumber = await canonical(receipt.blockNumber);
-  if (atNumber === null || atNumber.toLowerCase() !== receipt.blockHash.toLowerCase()) return "its receipt's block is not the chain's block at its number";
+  if (atNumber === null || atNumber.number !== receipt.blockNumber || atNumber.hash.toLowerCase() !== receipt.blockHash.toLowerCase()) return "its receipt's block is not the chain's block at its number";
+  return null;
+}
+
+/**
+ * Why an expired unmined Cross does not hold together on the node as reconciliation reads it again, or null where it
+ * does: where its nonce is below its sender's count at the final block F, its receipt by its hash, and where that
+ * receipt is at or below F, the chain's block at the receipt's number being the receipt's block. No receipt, or one
+ * above F, is no fault: reconciliation reads nothing more for it at F.
+ */
+async function expiredReadFault(rpc: JsonRpc, e: SavedExpired, countAtF: bigint, F: Header, canonical: (number: bigint) => Promise<{ number: bigint; hash: Hex } | null>): Promise<string | null> {
+  if (e.nonce >= countAtF) return null;
+  const receipt = await receiptOf(rpc, e.tx);
+  if (receipt === null || receipt.blockNumber > F.number) return null;
+  if (receipt.transactionHash.toLowerCase() !== e.tx) return 'the receipt answered is of another transaction';
+  const atNumber = await canonical(receipt.blockNumber);
+  if (atNumber === null || atNumber.number !== receipt.blockNumber || atNumber.hash.toLowerCase() !== receipt.blockHash.toLowerCase()) return "its receipt's block is not the chain's block at its number";
   return null;
 }
 
@@ -965,18 +1016,19 @@ export async function measureNode(settings: MeasureSettings, options: MeasureOpt
       qualification.push('saved state not examined (the database could not be read)');
       return;
     }
-    const required = anchors.heights.length + anchors.transactions.length;
+    const required = anchors.heights.length + anchors.transactions.length + anchors.expired.length;
     // Room for the rows after this one: the lag (140), the probe (600), the fixtures (3) and the Cross (8).
     const room = () => MEASURE_BOUND - counter.total() - 751;
     let examined = 0;
-    // Each anchor that did not hold, with the saved records that need it.
-    const faults: Array<{ what: string; requiredBy: string[]; why: string }> = [];
+    // Each anchor that did not hold, with the saved records that need it; and first, each conflict between the records.
+    const faults: SavedFault[] = [...anchors.conflicts];
     for (const h of anchors.heights) {
       if (room() < 2) break;
       const what = `block ${h.number} ${h.hash}`;
       try {
         const full = await block(h.number, true);
-        if (full === null || full.header.hash.toLowerCase() !== h.hash) faults.push({ what, requiredBy: h.requiredBy, why: "not the chain's block at its number" });
+        // A block answered at another number than the one asked for is not that block.
+        if (full === null || full.header.number !== h.number || full.header.hash.toLowerCase() !== h.hash) faults.push({ what, requiredBy: h.requiredBy, why: "not the chain's block at its number" });
         // The state at that saved hash, read through the header the numbered block gave.
         else await multicallAt(rpc, full.header, []).catch((err: unknown) => {
           if (err instanceof BoundReached) throw err;
@@ -988,8 +1040,11 @@ export async function measureNode(settings: MeasureSettings, options: MeasureOpt
       }
       examined += 1;
     }
-    // Each transaction with its receipt and the chain's block at the receipt's number: three requests.
-    const canonical = async (n: bigint) => (await block(n, false))?.header.hash ?? null;
+    // Each transaction with its receipt and the chain's block at the receipt's number, kept with the number it was answered at: three requests.
+    const canonical = async (n: bigint) => {
+      const b = await block(n, false);
+      return b === null ? null : { number: b.header.number, hash: b.header.hash };
+    };
     for (const t of anchors.transactions) {
       if (room() < 3) break;
       const what = `transaction ${t.hash}`;
@@ -1002,10 +1057,30 @@ export async function measureNode(settings: MeasureSettings, options: MeasureOpt
       }
       examined += 1;
     }
+    // Each expired unmined Cross, as reconciliation reads it again: the final block once, its sender's count there once,
+    // then its receipt and the chain's block at the receipt's number where its nonce is used: at most four requests.
+    let F: Header | null = null;
+    const counts = new Map<string, bigint>();
+    for (const e of anchors.expired) {
+      if (room() < 4) break;
+      const what = `transaction ${e.tx}`;
+      try {
+        F ??= await headerByTag(rpc, 'finalized');
+        let count = counts.get(e.sender.toLowerCase());
+        if (count === undefined) counts.set(e.sender.toLowerCase(), (count = await transactionCountAt(rpc, e.sender, byHash(F.hash))));
+        const why = await expiredReadFault(rpc, e, count, F, canonical);
+        if (why !== null) faults.push({ what, requiredBy: e.requiredBy, why });
+      } catch (err) {
+        if (err instanceof BoundReached) throw err;
+        faults.push({ what, requiredBy: e.requiredBy, why: F === null ? `the final block: ${failed(err)}` : failed(err) });
+      }
+      examined += 1;
+    }
     const omitted = required - examined;
     record.savedHeights = { read: true, complete: omitted === 0 && faults.length === 0, required, examined, omitted, snapshot: anchors.snapshot, faults };
     if (omitted > 0) missing.push(`the saved heights: ${omitted} of ${required} anchors not examined within the bound`);
-    if (faults.length > 0) missing.push(`the saved heights: ${faults.length} reads failed or did not match`);
+    if (anchors.conflicts.length > 0) missing.push(`the saved heights: ${anchors.conflicts.length} conflicts between saved records`);
+    if (faults.length > anchors.conflicts.length) missing.push(`the saved heights: ${faults.length - anchors.conflicts.length} reads failed or did not match`);
     scope.push("the saved anchors that reconciliation reads: each lane's watermark, every open Cross, and every Cross at or above its lane's watermark, in one read-only snapshot");
   }
 
@@ -1135,9 +1210,9 @@ export async function measureNode(settings: MeasureSettings, options: MeasureOpt
       if (options.replay !== null) {
         const r = options.replay;
         const o = set.sender.toLowerCase() !== r.sender.toLowerCase() ? { [set.relay]: { stateDiff: { [`0x${RELAY_SENDER_SLOT.toString(16).padStart(64, '0')}`]: slotWord(r.sender) } } } : undefined;
-        // The anchor names its block by number and hash: the Cross is tried only where the chain's block at that number is that hash.
+        // The anchor names its block by number and hash: the Cross is tried only where the chain's block at that number is that hash, answered at that number.
         const named = await block(r.anchor.number, false);
-        if (named === null || named.header.hash.toLowerCase() !== r.anchor.hash.toLowerCase()) {
+        if (named === null || named.header.number !== r.anchor.number || named.header.hash.toLowerCase() !== r.anchor.hash.toLowerCase()) {
           record.cross.push({ at: 'replay anchor', anchor: { number: r.anchor.number.toString(), hash: r.anchor.hash }, fixture: 'replay', provenance: r.provenance, override: o === undefined ? 'none' : 'relay sender set', reached: 'unavailable', call: 'not run', estimate: 'not run' });
           qualification.push("the replay's anchor is not the chain's block at its number");
         } else {

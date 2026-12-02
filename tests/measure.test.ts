@@ -623,23 +623,45 @@ test("a replay whose anchor names a hash that is not the chain's block at its nu
   assert.ok(!record.measurement.scope.includes('the executable Cross, from the replay payload at its anchor'));
 });
 
+test("a replay whose anchor's hash is answered at another number than the anchor's: the Cross is not tried at the block given, it is unavailable, and readiness is unresolved; answered at its own number, the control, it executes", async () => {
+  const anchor = (JSON.parse(await readFile(replayFile, 'utf8')) as { anchor: { number: string } }).anchor;
+  const asked = `0x${BigInt(anchor.number).toString(16)}`;
+  const over = { COURIER_ADDRESS: used, COURIER_ADDRESS_ROLE: 'courier', CROSS_REPLAY_FILE: replayFile };
+  const control = (await measured(over)).record.cross.find((c) => c.fixture === 'replay');
+  assert.deepEqual([control?.reached, control?.call], ['executable', 'answered'], 'the control: the anchor answered at its own number');
+  proxy.rule('eth_getBlockByNumber', { kind: 'rewriteResult', result: (params, r) => (params[0] === asked && r !== null ? { ...(r as Record<string, unknown>), number: `0x${(BigInt(anchor.number) + 1n).toString(16)}` } : r) });
+  let record: MeasureRecord;
+  try {
+    record = (await measured(over)).record;
+  } finally {
+    proxy.rule('eth_getBlockByNumber', null);
+  }
+  const replayed = record.cross.find((c) => c.fixture === 'replay');
+  assert.deepEqual([replayed?.at, replayed?.reached, replayed?.call, replayed?.estimate], ['replay anchor', 'unavailable', 'not run', 'not run']);
+  assert.ok(record.unresolved.includes("the replay's anchor is not the chain's block at its number"), JSON.stringify(record.unresolved));
+  assert.ok(!record.measurement.scope.includes('the executable Cross, from the replay payload at its anchor'));
+});
+
 // ──────────────────────────── the saved anchors: which, and whether each holds on the node ────────────────────────────
 
-test("the saved anchors in a snapshot's rows: a lane's watermark alone; a Cross at an outcome by the block that explains its nonce and the transaction in it; none for a Cross that explains no nonce", () => {
+test("the saved anchors in a snapshot's rows: a lane's watermark alone; a Cross at an outcome by the block that explains its nonce and the transaction in it; an expired unmined Cross by its receipt, read again where its nonce is used; none for a Cross not sent or replaced by the courier's own", () => {
   const lane = { sender: fixtureAddress('lane').toLowerCase(), nonce_to: '5', w_number: '100', w_hash: fixtureHash('block 100') };
   const by = (label: string) => `Cross ${fixtureHash(label)}`;
   const alone = savedInventory([lane], [], 'a snapshot');
-  assert.deepEqual(alone, { heights: [{ number: 100n, hash: fixtureHash('block 100'), requiredBy: [`lane ${lane.sender}: its watermark`] }], transactions: [], snapshot: 'a snapshot' });
+  assert.deepEqual(alone, { heights: [{ number: 100n, hash: fixtureHash('block 100'), requiredBy: [`lane ${lane.sender}: its watermark`] }], transactions: [], expired: [], conflicts: [], snapshot: 'a snapshot' });
   assert.deepEqual(savedInventory([{ ...lane, nonce_to: '0', w_number: null, w_hash: null }], [], 's').heights, [], 'a lane with no watermark yet names no block');
   const rows: Array<Record<string, unknown>> = [
     { bet_hash: fixtureHash('confirmed'), state: 'confirmed', tx_hash: fixtureHash('tx 1'), receipt_number: '120', receipt_hash: fixtureHash('block 120') },
     { bet_hash: fixtureHash('replaced by another'), state: 'replaced', replaced_by: fixtureHash('tx 2'), replaced_by_ours: false, replaced_number: '121', replaced_hash: fixtureHash('block 121') },
-    // Controls: none of these explains a nonce.
+    // An expired unmined Cross explains no nonce, but reconciliation reads its receipt again where its nonce is used.
+    { bet_hash: fixtureHash('expired unmined'), state: 'expired unmined', sender: lane.sender, nonce: '6', tx_hash: fixtureHash('tx 4') },
+    // Controls: none of these explains a nonce, and none is read again.
     { bet_hash: fixtureHash('not sent'), state: 'not sent', tx_hash: fixtureHash('tx 3') },
-    { bet_hash: fixtureHash('expired unmined'), state: 'expired unmined', tx_hash: fixtureHash('tx 4') },
     { bet_hash: fixtureHash('replaced by ours'), state: 'replaced', tx_hash: fixtureHash('tx 5'), replaced_by: fixtureHash('tx 6'), replaced_by_ours: true, replaced_number: '122', replaced_hash: fixtureHash('block 122') },
   ];
   const found = savedInventory([lane], rows, 's');
+  assert.deepEqual(found.expired, [{ sender: lane.sender, nonce: 6n, tx: fixtureHash('tx 4'), requiredBy: [`${by('expired unmined')}: its receipt, read again where its nonce is used`] }]);
+  assert.deepEqual(found.conflicts, []);
   assert.deepEqual(
     found.heights.map((h) => [h.number, h.requiredBy]),
     [
@@ -657,19 +679,51 @@ test("the saved anchors in a snapshot's rows: a lane's watermark alone; a Cross 
   );
 });
 
-test("a saved transaction holds only where its transaction, its receipt, the block its record names and the chain's block at that number agree: an agreeing control, a mismatched block, and an orphaned receipt", async () => {
+test('one hash saved at two numbers is a conflict between the records, never one anchor: each number is kept with its own records and the conflict names them all; one number and hash saved twice is one anchor with both records; the same for one transaction saved in two blocks and in one', () => {
+  const h = fixtureHash('one hash');
+  const [a, b, c] = ['a', 'b', 'c'].map((l) => fixtureAddress(`conflict lane ${l}`).toLowerCase()) as [string, string, string];
+  const lane = (sender: string, number: string) => ({ sender, nonce_to: '1', w_number: number, w_hash: h });
+  const apart = savedInventory([lane(a, '100'), lane(b, '101')], [], 's');
+  assert.deepEqual(apart.heights.map((x) => [x.number, x.hash, x.requiredBy]), [[100n, h, [`lane ${a}: its watermark`]], [101n, h, [`lane ${b}: its watermark`]]], 'each number kept, never merged into the first');
+  assert.deepEqual(apart.conflicts, [{ what: `block ${h}`, requiredBy: [`lane ${a}: its watermark`, `lane ${b}: its watermark`], why: 'saved at more than one number: 100, 101' }]);
+  const alike = savedInventory([lane(a, '100'), lane(c, '100')], [], 's');
+  assert.deepEqual([alike.heights.map((x) => [x.number, x.requiredBy]), alike.conflicts], [[[100n, [`lane ${a}: its watermark`, `lane ${c}: its watermark`]]], []], 'the control: one association saved twice is one anchor');
+  // One transaction, which two Crosses at an outcome save in their receipts' blocks: one hash at two numbers, then alike.
+  const tx = fixtureHash('one transaction');
+  const confirmed = (label: string, number: string) => ({ bet_hash: fixtureHash(label), state: 'confirmed', tx_hash: tx, receipt_number: number, receipt_hash: h });
+  const by = (label: string) => `Cross ${fixtureHash(label)}`;
+  const twice = savedInventory([], [confirmed('first', '120'), confirmed('second', '121')], 's');
+  assert.deepEqual(twice.transactions.map((t) => [t.hash, t.block, t.requiredBy]), [[tx, { number: 120n, hash: h }, [`${by('first')}: its transaction`]], [tx, { number: 121n, hash: h }, [`${by('second')}: its transaction`]]]);
+  assert.deepEqual(twice.conflicts, [
+    { what: `block ${h}`, requiredBy: [`${by('first')}: its receipt's block, which explains its nonce`, `${by('second')}: its receipt's block, which explains its nonce`], why: 'saved at more than one number: 120, 121' },
+    { what: `transaction ${tx}`, requiredBy: [`${by('first')}: its transaction`, `${by('second')}: its transaction`], why: `saved in more than one block: 120 ${h}, 121 ${h}` },
+  ]);
+  const once = savedInventory([], [confirmed('first', '120'), confirmed('second', '120')], 's');
+  assert.deepEqual([once.transactions.map((t) => [t.block, t.requiredBy]), once.conflicts], [[[{ number: 120n, hash: h }, [`${by('first')}: its transaction`, `${by('second')}: its transaction`]]], []], 'the control: one transaction saved alike is one');
+});
+
+test("a saved transaction holds only where its transaction, its receipt, the block its record names and the chain's block at that number, answered at that number, agree: an agreeing control, a mismatched block, an orphaned receipt, and the receipt's block answered at another number", async () => {
   const W = rig.account(73);
   await rig.fund(W);
   const hash = await rig.write(W, rig.addresses.coin, rig.abis.TestCoin as Abi, 'approve', [W.address, 1n]);
   const receipt = (await rig.rpc('eth_getTransactionReceipt', [hash])) as { blockNumber: Hex; blockHash: Hex };
   const at = { number: BigInt(receipt.blockNumber), hash: receipt.blockHash.toLowerCase() as Hex };
   const rpc = createJsonRpc(`${proxy.url}/no-print-7f3a`);
-  const canonical = async (n: bigint) => ((await rig.rpc('eth_getBlockByNumber', [`0x${n.toString(16)}`, false])) as { hash: Hex } | null)?.hash ?? null;
+  const canonical = async (n: bigint) => {
+    const b = (await rig.rpc('eth_getBlockByNumber', [`0x${n.toString(16)}`, false])) as { number: Hex; hash: Hex } | null;
+    return b === null ? null : { number: BigInt(b.number), hash: b.hash };
+  };
   const fault = (block: { number: bigint; hash: Hex } | null) => savedTransactionFault(rpc, { hash, block, requiredBy: ['a test record'] }, canonical);
   assert.equal(await fault(at), null, 'the agreeing control: the block its record names');
   assert.equal(await fault(null), null, 'the agreeing control: a record that names no block');
   assert.equal(await fault({ number: at.number + 1n, hash: at.hash }), 'its receipt is not in the block its record names', 'a mismatched number');
   assert.equal(await fault({ number: at.number, hash: fixtureHash('another block') }), 'its receipt is not in the block its record names', 'a mismatched hash');
+  // The receipt's block hash, answered for its number at another number: not that block.
+  const elsewhere = async (n: bigint) => {
+    const b = await canonical(n);
+    return b === null ? null : { number: b.number + 1n, hash: b.hash };
+  };
+  assert.equal(await savedTransactionFault(rpc, { hash, block: at, requiredBy: ['a test record'] }, elsewhere), "its receipt's block is not the chain's block at its number", 'the right hash at another number');
   // An orphaned receipt: the node answers the transaction and its receipt in a block at that number that is not the chain's, and the record names it.
   const orphan = fixtureHash('an orphaned block');
   const moved = (_: unknown[], r: unknown) => (r === null ? r : { ...(r as Record<string, unknown>), blockHash: orphan });
@@ -726,6 +780,142 @@ test("the saved anchors read from a database in one snapshot: a lane's watermark
   } finally {
     await server.end();
   }
+});
+
+/** A database of the courier's schema for `work`, ended after it. */
+async function withDatabase(name: string, work: (db: pg.Pool, url: string) => Promise<void>): Promise<void> {
+  const server = testServer();
+  try {
+    const { url } = await server.createWithSchema(name);
+    const db = new pg.Pool({ connectionString: url, max: 1 });
+    try {
+      await work(db, url);
+    } finally {
+      await db.end();
+    }
+  } finally {
+    await server.end();
+  }
+}
+
+/** A Cross of the lane's key at `nonce`, in `state`, saved with its bet: the bet's hash. */
+async function savedCross(db: pg.Pool, lane: string, label: string, nonce: bigint, state: string, extra: Record<string, unknown>): Promise<Hex> {
+  const bet = fixtureHash(label);
+  await db.query(
+    `INSERT INTO orders (hash, role, account, game_id, scorer, line_ticks, position_type, odds_tick, risk_amount, nonce, expiry, min_fill, signature, market_key, side, received_block, received_hash, received_time, bet_state)
+     VALUES ($1, 'take', $2, 1, $2, 0, 1, 196, 10000, $3, 1794268800, 0, $4, $5, 1, 100, $5, 1794268000, 'sent')`,
+    [bet, fixtureAddress(`account of ${label}`).toLowerCase(), nonce.toString(), `0x${'cc'.repeat(65)}`, fixtureHash(`market of ${label}`)],
+  );
+  const row: Record<string, unknown> = { bet_hash: bet, lane, epoch: 1, reservation: nonce.toString(), block_number: 100, block_hash: fixtureHash('block 100'), block_time: 1794268000, state, sender: lane, nonce: nonce.toString(), ...extra };
+  const columns = Object.keys(row);
+  await db.query(`INSERT INTO crosses (${columns.join(', ')}) VALUES (${columns.map((_, i) => `$${i + 1}`).join(', ')})`, Object.values(row));
+  return bet;
+}
+
+/** The rig's block this many below the latest: one that no rung of the test's ladder reads whole. */
+async function blockBack(back: bigint): Promise<{ number: bigint; hash: Hex }> {
+  const latest = BigInt((await rig.rpc('eth_blockNumber', [])) as Hex);
+  const b = (await rig.rpc('eth_getBlockByNumber', [`0x${(latest - back).toString(16)}`, false])) as { number: Hex; hash: Hex };
+  return { number: BigInt(b.number), hash: b.hash.toLowerCase() as Hex };
+}
+
+test("a saved block answered at another number than the one asked for is not that block: a lane's watermark whose hash is answered at the next number is a fault, and the saved state is not complete; answered at its own number, the control, it holds", async () => {
+  await withDatabase('measure_number', async (db, url) => {
+    const at = await blockBack(600n);
+    const lane = fixtureAddress('the lane answered at another number').toLowerCase();
+    await db.query('INSERT INTO lanes (sender, epoch, verified_nonce_to, verified_block_number, verified_block_hash) VALUES ($1, 1, 5, $2, $3)', [lane, at.number.toString(), at.hash]);
+    const control = (await measured({ DATABASE_URL: url })).record.savedHeights;
+    assert.deepEqual([control.complete, control.faults], [true, []], 'the control: answered at its own number');
+    // The block, read whole as the saved check reads it, answered with its own hash at the next number.
+    const asked = `0x${at.number.toString(16)}`;
+    proxy.rule('eth_getBlockByNumber', { kind: 'rewriteResult', result: (params, r) => (params[0] === asked && params[1] === true && r !== null ? { ...(r as Record<string, unknown>), number: `0x${(at.number + 1n).toString(16)}` } : r) });
+    let saved: MeasureRecord['savedHeights'];
+    try {
+      saved = (await measured({ DATABASE_URL: url })).record.savedHeights;
+    } finally {
+      proxy.rule('eth_getBlockByNumber', null);
+    }
+    assert.deepEqual([saved.required, saved.examined, saved.omitted, saved.complete], [1, 1, 0, false]);
+    assert.deepEqual(saved.faults, [{ what: `block ${at.number} ${at.hash}`, requiredBy: [`lane ${lane}: its watermark`], why: "not the chain's block at its number" }]);
+  });
+});
+
+test('two saved records that name one hash at two numbers are a conflict, not one anchor: both numbers are examined, the conflict is a fault beside the read that fails, and each count is of the anchors kept; one number and hash saved twice, the control, is one anchor and holds', async () => {
+  await withDatabase('measure_conflict', async (db, url) => {
+    const at = await blockBack(600n);
+    const [a, b, c] = ['a', 'b', 'c'].map((l) => fixtureAddress(`the saved lane ${l}`).toLowerCase()).sort() as [string, string, string];
+    const lane = (sender: string, number: bigint) => db.query('INSERT INTO lanes (sender, epoch, verified_nonce_to, verified_block_number, verified_block_hash) VALUES ($1, 1, 5, $2, $3)', [sender, number.toString(), at.hash]);
+    await lane(a, at.number);
+    await lane(c, at.number);
+    const alike = (await measured({ DATABASE_URL: url })).record.savedHeights;
+    assert.deepEqual([alike.required, alike.examined, alike.omitted, alike.complete, alike.faults], [1, 1, 0, true, []], 'the control: one association saved twice');
+    await lane(b, at.number + 1n);
+    const { record } = await measured({ DATABASE_URL: url });
+    const saved = record.savedHeights;
+    assert.deepEqual([saved.required, saved.examined, saved.omitted, saved.complete], [2, 2, 0, false]);
+    assert.deepEqual(saved.faults, [
+      { what: `block ${at.hash}`, requiredBy: [`lane ${a}: its watermark`, `lane ${c}: its watermark`, `lane ${b}: its watermark`], why: `saved at more than one number: ${at.number}, ${at.number + 1n}` },
+      { what: `block ${at.number + 1n} ${at.hash}`, requiredBy: [`lane ${b}: its watermark`], why: "not the chain's block at its number" },
+    ]);
+    assert.ok(record.unresolved.includes('the saved heights: 1 conflicts between saved records'), JSON.stringify(record.unresolved));
+    assert.ok(record.unresolved.includes('the saved heights: 1 reads failed or did not match'), JSON.stringify(record.unresolved));
+  });
+});
+
+test("an expired unmined Cross at or above its lane's watermark, its nonce used at the final block: its receipt is read again, and the saved state is not complete without that read; its receipt in a block that is not the chain's is a fault, and in the chain's block it holds; controls: one below the watermark, one whose nonce is not used and one whose nonce another transaction took are read no further", async () => {
+  const W = rig.account(74);
+  await rig.fund(W);
+  const hash = (await rig.write(W, rig.addresses.coin, rig.abis.TestCoin as Abi, 'approve', [W.address, 1n])).toLowerCase() as Hex;
+  const n = BigInt(((await rig.rpc('eth_getTransactionByHash', [hash])) as { nonce: Hex }).nonce);
+  // The final block, three below the latest, at or above the approval's: its nonce is used there.
+  await rig.mine(4);
+  await withDatabase('measure_expired', async (db, url) => {
+    const lane = W.address.toLowerCase();
+    const mark = await blockBack(0n);
+    await db.query('INSERT INTO lanes (sender, epoch, verified_nonce_to, verified_block_number, verified_block_hash) VALUES ($1, 1, $2, $3, $4)', [lane, n.toString(), mark.number.toString(), mark.hash]);
+    const expired = (label: string, nonce: bigint, tx: Hex) => savedCross(db, lane, label, nonce, 'expired unmined', { tx_hash: tx, hand_offs: 1 });
+    const [below, unused, another] = [fixtureHash('tx below the watermark'), fixtureHash('tx whose nonce is not used'), fixtureHash('tx whose nonce another took')];
+    await expired('expired below the watermark', n - 1n, below);
+    await expired('expired, its nonce not used', n + 2n, unused);
+    const took = await expired('expired, its nonce taken by another', n, another);
+    const asked: string[] = [];
+    let orphaned = false;
+    const orphan = fixtureHash('an orphaned block');
+    proxy.rule('eth_getTransactionReceipt', {
+      kind: 'rewriteResult',
+      result: (params, r) => {
+        const of = String(params[0]).toLowerCase();
+        asked.push(of);
+        return orphaned && of === hash && r !== null ? { ...(r as Record<string, unknown>), blockHash: orphan } : r;
+      },
+    });
+    try {
+      // The approval's receipt is read by the measurement's other rows too, where its block is the largest of the
+      // span: its reads are counted against the controls' run, which saves no Cross of it.
+      const fixtures = [below, unused, another];
+      const run = async () => {
+        asked.length = 0;
+        const saved = (await measured({ DATABASE_URL: url })).record.savedHeights;
+        return { saved, read: asked.filter((h) => fixtures.includes(h as Hex)), own: asked.filter((h) => h === hash).length };
+      };
+      const controls = await run();
+      assert.deepEqual([controls.saved.required, controls.saved.examined, controls.saved.omitted, controls.saved.complete, controls.saved.faults], [3, 3, 0, true, []], 'the watermark, and the two at or above it');
+      assert.deepEqual(controls.read, [another], 'only the receipt where the nonce is used is read; there is none, and that is no fault');
+      // The Cross's own transaction took its nonce: its receipt is read again, and must hold.
+      await db.query('DELETE FROM crosses WHERE bet_hash = $1', [took]);
+      const own = await expired('expired, its nonce taken by its own transaction', n, hash);
+      orphaned = true;
+      const faulted = await run();
+      assert.deepEqual([faulted.saved.required, faulted.saved.examined, faulted.saved.omitted, faulted.saved.complete], [3, 3, 0, false]);
+      assert.deepEqual(faulted.saved.faults, [{ what: `transaction ${hash}`, requiredBy: [`Cross ${own}: its receipt, read again where its nonce is used`], why: "its receipt's block is not the chain's block at its number" }]);
+      assert.deepEqual([faulted.read, faulted.own], [[], controls.own + 1], 'its receipt, read once more than the controls read it');
+      orphaned = false;
+      const held = await run();
+      assert.deepEqual([held.saved.complete, held.saved.faults, held.read, held.own], [true, [], [], controls.own + 1], "the control: its receipt in the chain's block holds");
+    } finally {
+      proxy.rule('eth_getTransactionReceipt', null);
+    }
+  });
 });
 
 test('a failure before the chain id: the chain id, the set and the count stay null, it is named, and the run ends with exit 1 and its real counts', async () => {
