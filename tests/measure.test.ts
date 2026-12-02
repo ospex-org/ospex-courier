@@ -1,0 +1,588 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtemp, readdir, readFile, writeFile } from 'node:fs/promises';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, before, test } from 'node:test';
+import { pathToFileURL } from 'node:url';
+import { encodeFunctionData, getAddress, keccak256, toHex, type Abi, type Address, type Hex } from 'viem';
+import {
+  BoundReached,
+  capFrom,
+  DIAGNOSTIC_CAP_BYTES,
+  earlyRefusalCross,
+  exitCode,
+  KINDS,
+  MEASURE_BOUND,
+  MEASURE_SETTINGS,
+  OPEN_CROSS_STATES,
+  printedLines,
+  requestCounter,
+  RIG_SIZES,
+  SAVED_ANCHOR_READS,
+  SCHEDULE,
+  type MeasureRecord,
+} from '../courier/chain/measure';
+import { ANSWER_CAP_BYTES, createJsonRpc } from '../courier/chain/rpc';
+import { readSet } from '../courier/chain/set';
+import { main } from '../scripts/measure-node';
+import { orderOn, sign, type Order } from './support/orders';
+import { startProxy, type ChainProxy } from './support/proxy';
+import { startRig, type Rig } from './support/rig';
+
+// `yarn measure:node`, read only: its settings, its bound on attempts, its
+// record and its printed lines, on synthetic records and on the rig. The rig
+// cannot hold the ladder's depth of 302,400 blocks in a test's time, so its
+// runs take a shallower ladder, as they take a sleep of nothing in place of
+// the lag loop's ten seconds, and one run takes a rig Cross figure of its own;
+// the command itself passes none of these, and the schedule it runs is pinned
+// below.
+
+const ROOT = new URL('../', import.meta.url);
+const MIB = 1_048_576;
+
+// ──────────────────────────── the command ────────────────────────────
+
+test('the command holds no signer, names no keystore, and reads only its settings', async () => {
+  const source = await readFile(new URL('courier/chain/measure.ts', ROOT), 'utf8');
+  const script = await readFile(new URL('scripts/measure-node.ts', ROOT), 'utf8');
+  for (const [name, text] of [['courier/chain/measure.ts', source], ['scripts/measure-node.ts', script]] as const) {
+    assert.doesNotMatch(text, /send\/signer/, `${name} imports the signer`);
+    assert.doesNotMatch(text, /COURIER_KEYSTORE/, `${name} names the keystore`);
+  }
+  // The module reads no setting of its own; the script hands it the environment and nothing else.
+  assert.doesNotMatch(source, /process\.env/);
+  assert.deepEqual([...MEASURE_SETTINGS], ['POLYGON_RPC_URL', 'SIGNPOST_ADDRESS', 'BETTING_ENTRY_ID', 'COURIER_ADDRESS', 'COURIER_ADDRESS_ROLE', 'TRACE_CHECK_TRANSACTION', 'CROSS_REPLAY_FILE', 'DATABASE_URL', 'DATABASE_CA_FILE']);
+  const pkg = JSON.parse(await readFile(new URL('package.json', ROOT), 'utf8')) as { scripts: Record<string, string> };
+  assert.equal(pkg.scripts['measure:node'], 'node --import tsx scripts/measure-node.ts');
+  assert.match(pkg.scripts['test:main'] ?? '', /(^| )tests\/measure\.test\.ts( |$)/);
+});
+
+test('the schedule, the bound and the formula are pinned', () => {
+  assert.equal(MEASURE_BOUND, 2_200);
+  assert.equal(DIAGNOSTIC_CAP_BYTES, 67_108_864);
+  assert.deepEqual(
+    { ...SCHEDULE, ladder: SCHEDULE.ladder.map(([l, n]) => [l, n.toString()]) },
+    {
+      headers: 1_000,
+      ladder: [['50 back', '50'], ['1,000 back', '1000'], ['10,000 back', '10000'], ['100,000 back', '100000'], ['302,400 back', '302400']],
+      lagPolls: 60,
+      lagEveryMs: 10_000,
+      countEveryPolls: 3,
+      probeTries: 300,
+      noncesSearched: 3,
+      readBCalls: 2,
+      readBQuotes: 100,
+      readCAccounts: 201,
+    },
+  );
+  assert.deepEqual({ readB: RIG_SIZES.readB, readC: RIG_SIZES.readC }, { readB: 340_327, readC: 271_847 });
+});
+
+test('the cap from M: max(4 MiB, ceil(2 × M / 1 MiB) × 1 MiB)', () => {
+  // The worked example: a full block of 2,914,203 bytes gives 6 MiB.
+  assert.equal(capFrom(2_914_203), 6_291_456);
+  assert.equal(capFrom(1), 4 * MIB, 'the floor');
+  assert.equal(capFrom(2 * MIB), 4 * MIB, 'twice 2 MiB is the floor itself');
+  assert.equal(capFrom(2 * MIB + 1), 5 * MIB, 'one byte more rounds up to the next whole MiB');
+  assert.equal(capFrom(3 * MIB), 6 * MIB);
+  assert.equal(capFrom(40 * MIB), 80 * MIB, 'a large number is still the number');
+});
+
+/** A node on this machine that answers every request with a result, and counts what arrives. */
+async function countingNode(): Promise<{ url: string; arrived: () => number; close(): Promise<void> }> {
+  let arrived = 0;
+  const server: Server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('end', () => {
+      arrived += 1;
+      const id = (JSON.parse(Buffer.concat(chunks).toString('utf8')) as { id: unknown }).id;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id, result: '0x1' }));
+    });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  return {
+    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    arrived: () => arrived,
+    close: async () => {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+test('every attempt is counted before it is sent: 2,200 reach the node, and the 2,201st is never sent', async () => {
+  const node = await countingNode();
+  try {
+    const counter = requestCounter();
+    const rpc = createJsonRpc(node.url, 10_000, { beforeRequest: counter.before });
+    for (let i = 0; i < MEASURE_BOUND; i++) await rpc.request(i % 2 === 0 ? 'eth_blockNumber' : 'eth_chainId', []);
+    await assert.rejects(rpc.request('eth_blockNumber', []), BoundReached);
+    assert.deepEqual({ arrived: node.arrived(), total: counter.total(), reached: counter.reached() }, { arrived: 2_200, total: 2_200, reached: true });
+    assert.deepEqual(counter.byMethod(), { eth_blockNumber: 1_100, eth_chainId: 1_100 });
+  } finally {
+    await node.close();
+  }
+});
+
+test('a setting missing or invalid is named, never its value, and the node is asked nothing: exit 2', async (t) => {
+  const node = await countingNode();
+  const marker = 'value-never-printed-5c1e';
+  const good: Record<string, string> = {
+    POLYGON_RPC_URL: node.url,
+    SIGNPOST_ADDRESS: '0x00000000000000000000000000000000000000a1',
+    BETTING_ENTRY_ID: '0',
+    COURIER_ADDRESS: '0x000000000000000000000000000000000000dEaD',
+    COURIER_ADDRESS_ROLE: 'stand-in',
+  };
+  const runs = pathToFileURL(`${await mkdtemp(join(tmpdir(), 'measure-settings-'))}/`);
+  const ran = async (env: Record<string, string>) => {
+    const out: string[] = [];
+    const code = await main(env, { out: (l) => out.push(l), runs, commit: () => 'fixture commit' });
+    return { code, out };
+  };
+  try {
+    for (const name of ['POLYGON_RPC_URL', 'SIGNPOST_ADDRESS', 'BETTING_ENTRY_ID', 'COURIER_ADDRESS', 'COURIER_ADDRESS_ROLE']) {
+      await t.test(`${name} not set`, async () => {
+        const env = { ...good };
+        delete env[name];
+        assert.deepEqual(await ran(env), { code: 2, out: [`measure:node: settings: ${name} is not set`] });
+      });
+    }
+    const invalid: Array<[string, string]> = [
+      ['POLYGON_RPC_URL', `ftp://${marker}.example.test/`],
+      ['POLYGON_RPC_URL', `http://${marker}.example.test/`],
+      ['SIGNPOST_ADDRESS', marker],
+      ['BETTING_ENTRY_ID', marker],
+      ['COURIER_ADDRESS', marker],
+      ['COURIER_ADDRESS_ROLE', marker],
+      ['TRACE_CHECK_TRANSACTION', marker],
+      ['DATABASE_URL', `mysql://${marker}@db.example.test/x`],
+      ['CROSS_REPLAY_FILE', join(tmpdir(), `${marker}-absent.json`)],
+    ];
+    for (const [name, value] of invalid) {
+      await t.test(`${name} invalid`, async () => {
+        const got = await ran({ ...good, [name]: value });
+        assert.deepEqual(got, { code: 2, out: [`measure:node: settings: ${name} is invalid`] });
+        assert.ok(!got.out.join('\n').includes(marker), 'no value printed');
+      });
+    }
+    await t.test('the command itself, as a process: exit 2 and the one line', () => {
+      const child = spawnSync(process.execPath, ['--import', 'tsx', 'scripts/measure-node.ts'], {
+        cwd: ROOT,
+        encoding: 'utf8',
+        env: { PATH: process.env.PATH ?? '', SystemRoot: process.env.SystemRoot ?? '', ...good, COURIER_ADDRESS_ROLE: marker },
+      });
+      assert.equal(child.status, 2, child.stderr);
+      assert.equal(child.stdout, 'measure:node: settings: COURIER_ADDRESS_ROLE is invalid\n');
+      assert.ok(!`${child.stdout}${child.stderr}`.includes(marker));
+    });
+    assert.equal(node.arrived(), 0, 'the node was asked nothing');
+    assert.deepEqual(await readdir(runs), [], 'no record is written');
+  } finally {
+    await node.close();
+  }
+});
+
+test('the saved heights are read from these columns and JSON paths of the open Crosses, each in the schema', async () => {
+  assert.deepEqual(
+    [...SAVED_ANCHOR_READS],
+    [
+      'crosses.state',
+      'crosses.block_number',
+      'crosses.block_hash',
+      'crosses.tx_hash',
+      'crosses.receipt_block_number',
+      'crosses.receipt_block_hash',
+      'crosses.final_block_number',
+      'crosses.final_block_hash',
+      'crosses.replaced_by',
+      "crosses.checked -> 'send' -> 'nonce' -> 'final' ->> 'number'",
+      "crosses.checked -> 'send' -> 'nonce' -> 'final' ->> 'hash'",
+    ],
+  );
+  assert.deepEqual([...OPEN_CROSS_STATES], ['signed', 'handing off', 'sent', 'pending', 'unknown']);
+  const schema = await readFile(new URL('db/schema.sql', ROOT), 'utf8');
+  const crosses = schema.slice(schema.indexOf('CREATE TABLE IF NOT EXISTS crosses ('));
+  for (const read of SAVED_ANCHOR_READS) {
+    const column = read.replace(/^crosses\./, '').split(' ')[0] as string;
+    assert.match(crosses, new RegExp(`(^|\\n)\\s+${column}\\s`), `crosses.${column} is in the schema`);
+  }
+  // The search's anchor is the path the lane's own reconciliation reads (courier/send/outcome.ts, unusedAtOf).
+  const outcome = await readFile(new URL('courier/send/outcome.ts', ROOT), 'utf8');
+  assert.match(outcome, /send\?: \{ nonce\?: \{ final\?: \{ number\?: string; hash\?: string \}/);
+  for (const state of OPEN_CROSS_STATES) assert.ok(crosses.includes(`'${state}'`), `${state} is a state of the schema`);
+});
+
+// ──────────────────────────── the record and its lines, on synthetic records ────────────────────────────
+
+/** A fixture hash, visibly one: the hash of a label that says so. */
+const fixtureHash = (label: string): Hex => keccak256(toHex(`fixture: ${label}`));
+const fixtureAddress = (label: string): Address => getAddress(`0x${keccak256(toHex(`fixture: ${label}`)).slice(26)}`);
+
+/**
+ * One complete synthetic record: every success branch the type allows, its totals reconciled, its head at or above
+ * the deployment. Each hash and address is a fixture's, made from a label that says so.
+ */
+function syntheticRecord(): MeasureRecord {
+  const byMethod = { eth_chainId: 1, eth_call: 917, eth_getBlockByNumber: 1_187, eth_getBlockByHash: 8, eth_getTransactionByHash: 18, eth_getTransactionReceipt: 18, eth_getTransactionCount: 30, debug_traceTransaction: 1, eth_estimateGas: 8, eth_getStorageAt: 1, eth_maxPriorityFeePerGas: 1 };
+  const total = Object.values(byMethod).reduce((a, b) => a + b, 0);
+  const deploy = 79_000_000;
+  const head = 79_400_000;
+  const block = (n: number) => ({ number: n.toString(), hash: fixtureHash(`block ${n}`) });
+  return {
+    command: 'measure:node',
+    startedAt: '2026-12-03T15:00:02.000Z',
+    endedAt: '2026-12-03T15:11:40.000Z',
+    build: { commit: 'f'.repeat(40), answerCapBytes: ANSWER_CAP_BYTES },
+    chainId: '137',
+    set: { entry: '1', relay: fixtureAddress('relay'), deployBlock: deploy.toString() },
+    sender: { address: '0x000000000000000000000000000000000000dEaD', role: 'stand-in', countAtLatest: '0' },
+    requests: { total, bound: 2200, stoppedAtBound: false, byMethod },
+    envelopes: Object.fromEntries(Object.entries(byMethod).map(([m, n]) => [m, { result: m === 'eth_call' || m === 'eth_estimateGas' ? n - 4 : n, error: m === 'eth_call' || m === 'eth_estimateGas' ? 4 : 0, both: 0, neither: 0 }])),
+    measurement: { complete: true, scope: ['every row'], excluded: ['executable Cross response (ruling S1)'], missing: [], censored: [] },
+    largest: {
+      byKind: {
+        'full block': { bytes: 2_914_203, at: '79399800', source: 'live' },
+        receipt: { bytes: 48_211, at: '79399800', source: 'live' },
+        transaction: { bytes: 6_102, at: '79399800', source: 'live' },
+        trace: { bytes: 120_455, at: '79399800', source: 'live' },
+        header: { bytes: 1_402, at: '79400000', source: 'live' },
+        'read B': { bytes: 340_329, at: '79400000', source: 'live' },
+        'read C': { bytes: 271_849, at: '79400000', source: 'live' },
+        check: { bytes: 2_210, at: '79400000', source: 'live' },
+        cross: { bytes: RIG_SIZES.cross, at: null, source: 'rig' },
+      },
+      byMethod: { eth_getBlockByNumber: { bytes: 2_914_203, at: '79399800' } },
+      M: { bytes: 2_914_203, kind: 'full block', at: '79399800' },
+    },
+    cap: { formula: 'max(4 MiB, ceil(2 × M / 1 MiB) × 1 MiB)', bytes: 6_291_456, thisBuild: ANSWER_CAP_BYTES, over: [] },
+    heights: [{ label: 'latest', number: head.toString(), byNumber: 'ok', byHash: 'ok', stateAtHash: 'ok', fullBlock: { bytes: 101_220, transactions: 61 }, byHashMatched: { transactions: 2, receipts: 2, mismatched: 0 } }],
+    nonce: { standIn: 'no used nonce', searched: [] },
+    savedHeights: { read: false, complete: false, required: null, examined: null, omitted: null, snapshot: null },
+    interval: { headers: 1_000, meanSeconds: 2.01, least: 1, most: 4 },
+    finality: { polls: 60, lagBlocks: { least: 2, most: 5, mean: 3.4 }, headWasFinal: 0, countAtOneHash: { hash: block(head - 3).hash, agreed: 20, differed: 0 } },
+    probe: { tries: 300, forThatBlock: 300, forAnother: 0, refused: 0 },
+    cross: [{ at: 'latest', anchor: block(head), fixture: 'early-refusal probe', provenance: 'fixture orders', override: 'relay sender set', reached: 'early refusal', call: 'refused by the contract (0x00000000)', estimate: 'refused by the contract (0x00000000)' }],
+    trace: { tried: true, ok: true, informational: true },
+    readiness: 'qualified',
+    unresolved: [],
+  };
+}
+
+const PATH = 'runs/measure-node-2026-12-03T15-00-02.000Z.json';
+
+test('a complete synthetic record: its totals reconcile, its head is at or above the deployment, and it prints its seven lines; exit 0', () => {
+  const r = syntheticRecord();
+  assert.equal(r.requests.total, Object.values(r.requests.byMethod).reduce((a, b) => a + b, 0));
+  for (const [m, e] of Object.entries(r.envelopes)) assert.equal(e.result + e.error + e.both + e.neither, r.requests.byMethod[m], m);
+  assert.ok(BigInt(r.heights[0]?.number ?? 0) >= BigInt(r.set?.deployBlock ?? Infinity), 'the head is at or above the deployment');
+  assert.equal(r.cap.bytes, capFrom(r.largest.M?.bytes ?? 0));
+  assert.deepEqual(Object.keys(r.largest.byKind).sort(), [...KINDS].sort());
+  assert.deepEqual(printedLines(r, PATH), [
+    `measure:node: ${r.requests.total} requests to the node, 8 refused, 0 failed (at most 2200); the node's address is not printed`,
+    'measure:node: the largest answer: 2914203 bytes, full block at block 79399800',
+    "measure:node: the cap from it: 6291456 bytes, twice the largest rounded up to a whole MiB, at least 4 MiB; this build's cap is 8388608: every answer fits",
+    'measure:node: a block every 2.01 s over 1,000 (least 1, most 4); the final block 2 to 5 blocks behind the head over 10 minutes',
+    'measure:node: 300 tries, each at its own just-read latest hash: 300 answered for that block, 0 for another, 0 refused; a sample, not a proof',
+    'measure:node: every required read answered; read only, so this does not show that the node takes a transaction',
+    `measure:node: the record: ${PATH}`,
+  ]);
+  assert.equal(exitCode(r), 0);
+});
+
+test('the expected record of a run with the stand-in and no database: sizing complete, readiness unresolved, exit 1', () => {
+  const r = { ...syntheticRecord(), readiness: 'unresolved' as const, unresolved: ['saved state not examined (no database)', 'executable Cross path not qualified (ruling S1)'] };
+  const lines = printedLines(r, PATH);
+  assert.equal(lines[1], 'measure:node: the largest answer: 2914203 bytes, full block at block 79399800');
+  assert.equal(lines[5], 'measure:node: readiness unresolved: saved state not examined (no database); the record lists every item');
+  assert.equal(exitCode(r), 1);
+});
+
+test('an incomplete record names no largest answer and computes no cap, with M and the cap null, and the bound reached says so first', () => {
+  const base = syntheticRecord();
+  const r: MeasureRecord = {
+    ...base,
+    requests: { ...base.requests, stoppedAtBound: true },
+    measurement: { ...base.measurement, complete: false, missing: ['stopped at the bound of 2200 requests'] },
+    largest: { ...base.largest, M: null },
+    cap: { ...base.cap, bytes: null },
+    readiness: 'unresolved',
+    unresolved: ['stopped at the bound of 2200 requests'],
+  };
+  const lines = printedLines(r, PATH);
+  assert.deepEqual(lines.slice(0, 3), [
+    `measure:node: ${r.requests.total} requests to the node, 8 refused, 0 failed; stopped at the bound of 2200, so the record is incomplete; the node's address is not printed`,
+    'measure:node: the largest answer is not established; required measurements are missing or censored; see the record',
+    "measure:node: no final cap was computed; this build's cap is 8388608; see the record",
+  ]);
+  assert.equal(lines[lines.length - 2], 'measure:node: readiness unresolved: stopped at the bound of 2200 requests; the record lists every item');
+  assert.equal(exitCode(r), 1);
+});
+
+test("answers over this build's cap: the cap's line says how many do not fit", () => {
+  const base = syntheticRecord();
+  const r: MeasureRecord = { ...base, cap: { ...base.cap, over: [{ kind: 'full block', method: 'eth_getBlockByNumber', at: '79399800', bytes: 9_000_000 }, { kind: 'trace', method: 'debug_traceTransaction', at: '79399800', bytes: 8_400_000 }] } };
+  assert.equal(printedLines(r, PATH)[2], "measure:node: the cap from it: 6291456 bytes, twice the largest rounded up to a whole MiB, at least 4 MiB; this build's cap is 8388608: 2 answers do not fit; see the record");
+});
+
+test('the lag line prints only for a complete 1,000-header interval and ten-minute sample, and the probe line only for all 300 tries: never a zero or a null in their place', () => {
+  const base = syntheticRecord();
+  const lag = (r: MeasureRecord) => printedLines(r, PATH).some((l) => l.startsWith('measure:node: a block every'));
+  const probe = (r: MeasureRecord) => printedLines(r, PATH).some((l) => l.startsWith('measure:node: 300 tries'));
+  assert.ok(lag(base) && probe(base));
+  assert.equal(lag({ ...base, interval: null }), false, 'no interval');
+  assert.equal(lag({ ...base, interval: { ...(base.interval as NonNullable<MeasureRecord['interval']>), headers: 999 } }), false, 'a partial interval');
+  assert.equal(lag({ ...base, finality: null }), false, 'no finality sample');
+  assert.equal(lag({ ...base, finality: { ...(base.finality as NonNullable<MeasureRecord['finality']>), polls: 59 } }), false, 'a partial finality sample');
+  assert.equal(probe({ ...base, probe: null }), false, 'no probe');
+  assert.equal(probe({ ...base, probe: { tries: 299, forThatBlock: 299, forAnother: 0, refused: 0 } }), false, 'a partial probe');
+  for (const r of [{ ...base, interval: null, finality: null, probe: null }]) {
+    const lines = printedLines(r, PATH);
+    assert.equal(lines.length, 5);
+    assert.ok(lines.every((l) => !/null|undefined|NaN/.test(l)), lines.join('\n'));
+  }
+});
+
+// ──────────────────────────── on the rig ────────────────────────────
+
+let rig: Rig;
+let proxy: ChainProxy;
+/** The test's ladder: the rig's depth, in the place of the command's 302,400. */
+const LADDER: ReadonlyArray<readonly [string, bigint]> = [
+  ['50 back', 50n],
+  ['100 back', 100n],
+  ['200 back', 200n],
+  ['500 back', 500n],
+  ['1,100 back', 1_100n],
+];
+/** A sender with used nonces after the set's deployment: the nonzero control. */
+let used: Address;
+let replayFile: string;
+let runs: URL;
+
+before(async () => {
+  rig = await startRig();
+  proxy = await startProxy(rig.url);
+  proxy.finalFollows(3n);
+  runs = pathToFileURL(`${await mkdtemp(join(tmpdir(), 'measure-runs-'))}/`);
+  // A sender whose nonces are used after the deployment: its funding is five transactions of its own.
+  const S = rig.account(70);
+  await rig.fund(S);
+  used = S.address;
+  // A Cross that executes, for the replay path: two funded accounts, each order signed, at the block after them.
+  // The taking order lives the contract's longest, 30 seconds, from the anchor's time.
+  const [X, Y] = [rig.account(71), rig.account(72)];
+  await rig.fund(X);
+  await rig.fund(Y);
+  const T = await rig.time();
+  const x: Order = { ...orderOn(rig, X, { expiry: T + 3_600n, oddsTick: 200, riskAmount: 10_000n }), positionType: 0 };
+  const y: Order = { ...orderOn(rig, Y, { expiry: T + 30n, oddsTick: 200, riskAmount: 10_000n }), positionType: 1 };
+  const data = encodeFunctionData({
+    abi: rig.abis.OspexCourierRelay as Abi,
+    functionName: 'cross',
+    args: [{ order: y, signature: await sign(Y, y, 31337, rig.addresses.matching) }, [{ order: x, signature: await sign(X, x, 31337, rig.addresses.matching) }]],
+  } as never);
+  const anchor = (await rig.rpc('eth_getBlockByNumber', ['latest', false])) as { number: Hex; hash: Hex };
+  replayFile = join(await mkdtemp(join(tmpdir(), 'measure-replay-')), 'replay.json');
+  await writeFile(replayFile, JSON.stringify({ provenance: 'the rig: a Cross of two funded fixture accounts, signed by the test', sender: rig.accounts.sender.address, anchor: { number: BigInt(anchor.number).toString(), hash: anchor.hash }, data }));
+  // The depth the 1,000 headers and the test's ladder need, two seconds apart.
+  await rig.rpc('anvil_mine', [`0x${(1_300).toString(16)}`, '0x2']);
+});
+
+after(async () => {
+  await proxy?.close();
+  await rig?.close();
+});
+
+const env = (over: Record<string, string>): Record<string, string> => ({
+  POLYGON_RPC_URL: `${proxy.url}/no-print-7f3a`,
+  SIGNPOST_ADDRESS: rig.addresses.signpost,
+  BETTING_ENTRY_ID: rig.bettingEntryId.toString(),
+  COURIER_ADDRESS: '0x000000000000000000000000000000000000dEaD',
+  COURIER_ADDRESS_ROLE: 'stand-in',
+  ...over,
+});
+
+/**
+ * One run of the command, in process, at the rig: its exit, its lines, its record as written and the record's text,
+ * and whatever else the process wrote to its stdout and stderr while it ran.
+ */
+async function measured(over: Record<string, string>, rigCross?: number): Promise<{ code: 0 | 1 | 2; out: string[]; record: MeasureRecord; text: string; arrived: number; streams: string }> {
+  const before_ = proxy.count();
+  const out: string[] = [];
+  const seen = new Set(await readdir(runs));
+  const streams: string[] = [];
+  const writes = [process.stdout.write, process.stderr.write] as const;
+  const tee = (stream: NodeJS.WriteStream, write: typeof process.stdout.write) =>
+    ((chunk: unknown, ...rest: unknown[]) => {
+      streams.push(String(chunk));
+      return (write as (...a: unknown[]) => boolean).call(stream, chunk, ...rest);
+    }) as typeof process.stdout.write;
+  process.stdout.write = tee(process.stdout, writes[0]);
+  process.stderr.write = tee(process.stderr, writes[1]);
+  let code: 0 | 1 | 2;
+  try {
+    code = await main(env(over), { out: (l) => out.push(l), runs, commit: () => 'the commit under test', measure: { sleep: async () => undefined, ladder: LADDER, ...(rigCross === undefined ? {} : { rigCross }) } });
+  } finally {
+    [process.stdout.write, process.stderr.write] = writes;
+  }
+  const written = (await readdir(runs)).filter((f) => !seen.has(f));
+  assert.equal(written.length, 1, 'one record written');
+  const text = await readFile(new URL(written[0] as string, runs), 'utf8');
+  assert.equal(out[out.length - 1], `measure:node: the record: runs/${written[0]}`);
+  return { code, out, record: JSON.parse(text) as MeasureRecord, text, arrived: proxy.count() - before_, streams: streams.join('') };
+}
+
+const TOP_KEYS = ['build', 'cap', 'chainId', 'command', 'cross', 'endedAt', 'envelopes', 'finality', 'heights', 'interval', 'largest', 'measurement', 'nonce', 'probe', 'readiness', 'requests', 'savedHeights', 'sender', 'set', 'startedAt', 'trace', 'unresolved'];
+
+test("the stand-in at the rig, with no database and no replay: sizing complete, the executable Cross excluded by ruling S1, saved state not examined, exit 1; the node's address in no line and not in the record", async () => {
+  const { code, out, record, text, arrived, streams } = await measured({});
+  assert.equal(code, 1);
+  assert.deepEqual(Object.keys(record).sort(), TOP_KEYS, "the record's top-level keys");
+  assert.deepEqual(Object.keys(record.largest).sort(), ['M', 'byKind', 'byMethod'], 'the record names M');
+  // The marker in the node's address is in no printed line, in nothing else the process wrote, and nowhere in the record.
+  for (const where of [out.join('\n'), streams, text]) assert.ok(!where.includes('no-print-7f3a') && !where.includes(proxy.url), 'the address is not printed');
+  // Totals reconcile, with the node's own count of what arrived.
+  assert.equal(record.requests.total, arrived);
+  assert.equal(record.requests.total, Object.values(record.requests.byMethod).reduce((a, b) => a + b, 0));
+  assert.ok(record.requests.total <= MEASURE_BOUND && !record.requests.stoppedAtBound);
+  assert.deepEqual([record.chainId, record.set?.relay, record.sender], ['31337', getAddress(rig.addresses.relay), { address: '0x000000000000000000000000000000000000dEaD', role: 'stand-in', countAtLatest: '0' }]);
+  assert.deepEqual(record.nonce, { standIn: 'no used nonce', searched: [] });
+  // Sizing complete, under ruling S1: M is the largest live answer, the cap its formula's, the rig's Cross below it.
+  assert.deepEqual(record.measurement.missing, []);
+  assert.equal(record.measurement.complete, true);
+  assert.deepEqual(record.measurement.excluded, ['executable Cross response (ruling S1)']);
+  const M = record.largest.M;
+  assert.ok(M !== null && M.kind === 'read B' && M.bytes > 300_000, JSON.stringify(M));
+  assert.equal(record.cap.bytes, capFrom(M.bytes));
+  assert.ok(RIG_SIZES.cross < M.bytes);
+  assert.deepEqual(record.largest.byKind.cross, { bytes: RIG_SIZES.cross, at: null, source: 'rig' });
+  assert.deepEqual(record.unresolved, ['saved state not examined (no database)', 'executable Cross path not qualified (ruling S1)']);
+  assert.equal(record.readiness, 'unresolved');
+  // Every height read four ways; the samples whole.
+  assert.deepEqual(record.heights.map((h) => [h.label, h.byNumber, h.byHash, h.stateAtHash]), [['latest', 'ok', 'ok', 'ok'], ['finalized', 'ok', 'ok', 'ok'], ...LADDER.map(([l]) => [l, 'ok', 'ok', 'ok']), ['deploy block', 'ok', 'ok', 'ok']]);
+  assert.equal(record.interval?.headers, 1_000);
+  assert.deepEqual([record.finality?.polls, record.finality?.lagBlocks.least, record.finality?.countAtOneHash.differed], [60, 3, 0]);
+  assert.deepEqual(record.probe, { tries: 300, forThatBlock: 300, forAnother: 0, refused: 0 });
+  assert.deepEqual(record.cross.map((c) => [c.at, c.fixture, c.override, c.reached]), [
+    ['latest', 'early-refusal probe', 'none', 'early refusal'],
+    ['latest', 'early-refusal probe', 'relay sender set', 'early refusal'],
+    ['50 back', 'early-refusal probe', 'none', 'early refusal'],
+    ['50 back', 'early-refusal probe', 'relay sender set', 'early refusal'],
+    ['latest', 'replay', 'none', 'unavailable'],
+  ]);
+  assert.deepEqual(out.slice(0, 3), [
+    `measure:node: ${record.requests.total} requests to the node, ${Object.values(record.envelopes).reduce((n, e) => n + e.error, 0)} refused, 0 failed (at most 2200); the node's address is not printed`,
+    `measure:node: the largest answer: ${M.bytes} bytes, read B at block ${M.at}`,
+    `measure:node: the cap from it: ${4 * MIB} bytes, twice the largest rounded up to a whole MiB, at least 4 MiB; this build's cap is ${ANSWER_CAP_BYTES}: every answer fits`,
+  ]);
+  assert.equal(out.length, 7);
+  assert.equal(out[5], 'measure:node: readiness unresolved: saved state not examined (no database); the record lists every item');
+});
+
+test("the rig's Cross maxima: the largest answer to a Cross's call or estimate, executable or refused early, is the pinned figure", async () => {
+  const set = await readSet(createJsonRpc(rig.url), { signpostAddress: rig.addresses.signpost, bettingEntryId: rig.bettingEntryId }, 31337n);
+  const replay = JSON.parse(await readFile(replayFile, 'utf8')) as { sender: Address; anchor: { hash: Hex }; data: Hex };
+  const latest = (await rig.rpc('eth_getBlockByNumber', ['latest', false])) as { hash: Hex; timestamp: Hex };
+  /** One request with the id 1, its answer's size in bytes. */
+  const sizeOf = async (method: string, params: unknown[]) => {
+    const res = await fetch(rig.url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
+    return Buffer.byteLength(await res.text());
+  };
+  const executable = { from: replay.sender, to: set.relay, data: replay.data, value: '0x0' };
+  const early = { from: '0x000000000000000000000000000000000000dEaD', to: set.relay, data: earlyRefusalCross(set, BigInt(latest.timestamp)), value: '0x0' };
+  const sizes = {
+    executableCall: await sizeOf('eth_call', [executable, { blockHash: replay.anchor.hash }]),
+    executableEstimate: await sizeOf('eth_estimateGas', [executable, { blockHash: replay.anchor.hash }]),
+    earlyCall: await sizeOf('eth_call', [early, { blockHash: latest.hash }]),
+    earlyEstimate: await sizeOf('eth_estimateGas', [early, { blockHash: latest.hash }]),
+  };
+  assert.equal(Math.max(...Object.values(sizes)), RIG_SIZES.cross, JSON.stringify(sizes));
+});
+
+test("ruling S1's guard: a rig Cross figure not below M leaves the sizing incomplete, with M and the cap null, and says so", async () => {
+  const { code, record, out } = await measured({}, 1_000_000);
+  assert.equal(code, 1);
+  assert.deepEqual(record.largest.byKind.cross, { bytes: 1_000_000, at: null, source: 'rig' });
+  assert.deepEqual([record.measurement.complete, record.largest.M, record.cap.bytes], [false, null, null]);
+  assert.equal(record.unresolved[0], "the rig's Cross maxima are not below M");
+  assert.deepEqual(out.slice(1, 3), [
+    'measure:node: the largest answer is not established; required measurements are missing or censored; see the record',
+    `measure:node: no final cap was computed; this build's cap is ${ANSWER_CAP_BYTES}; see the record`,
+  ]);
+  // Its pair: the pinned figure, below M, leaves the same run complete.
+  const pinned = await measured({});
+  assert.deepEqual([pinned.record.measurement.complete, pinned.record.cap.bytes !== null], [true, true]);
+});
+
+test('a sender with used nonces, and a Cross from a replay payload: each nonce found at one final block from the deploy block, and the Cross executes at its anchor', async () => {
+  const { code, record } = await measured({ COURIER_ADDRESS: used, COURIER_ADDRESS_ROLE: 'courier', CROSS_REPLAY_FILE: replayFile });
+  assert.equal(code, 1);
+  assert.ok(BigInt(record.sender.countAtLatest ?? '0') >= 3n, JSON.stringify(record.sender));
+  assert.equal(record.nonce.standIn, null);
+  assert.equal(record.nonce.searched.length, 3);
+  for (const s of record.nonce.searched) {
+    assert.equal(s.unusedAt?.label, 'deploy block, a stand-in', JSON.stringify(s));
+    assert.ok(s.found !== null && s.found.canonical, JSON.stringify(s));
+    assert.ok(BigInt(s.unusedAt?.countAt ?? '99') <= BigInt(s.nonce));
+  }
+  const replayed = record.cross.find((c) => c.fixture === 'replay');
+  assert.deepEqual([replayed?.at, replayed?.reached, replayed?.override, replayed?.call, replayed?.estimate], ['replay anchor', 'executable', 'none', 'answered', 'answered']);
+  assert.deepEqual(record.measurement.excluded, []);
+  assert.equal(record.measurement.complete, true);
+  assert.deepEqual(record.unresolved, ['saved state not examined (no database)']);
+});
+
+test('a failure before the chain id: the chain id, the set and the count stay null, it is named, and the run ends with exit 1 and its real counts', async () => {
+  proxy.rule('eth_chainId', { kind: 'refuse', code: -32000, message: 'refused by the test' });
+  try {
+    const { code, record, out, arrived, text, streams } = await measured({});
+    assert.equal(code, 1);
+    assert.deepEqual([record.chainId, record.set, record.sender.countAtLatest, record.largest.M, record.cap.bytes], [null, null, null, null, null]);
+    // The node's own words are in no line and not in the record: the failure is named by its kind and code.
+    for (const where of [out.join('\n'), streams, text]) assert.ok(!where.includes('refused by the test'), 'no raw provider error');
+    assert.deepEqual(record.measurement.missing, ['the chain id: refused (-32000)']);
+    assert.equal(record.measurement.complete, false);
+    // The client tries no request twice: the one refused request is the count.
+    assert.deepEqual([record.requests.total, arrived], [1, 1]);
+    assert.equal(out[1], 'measure:node: the largest answer is not established; required measurements are missing or censored; see the record');
+    assert.equal(out[out.length - 2], 'measure:node: readiness unresolved: the chain id: refused (-32000); the record lists every item');
+  } finally {
+    proxy.rule('eth_chainId', null);
+  }
+});
+
+test('a failure before the set: the chain id is read, the set and the count stay null, and the set is named', async () => {
+  proxy.rule('eth_call', { kind: 'refuse', code: -32000, message: 'refused by the test' });
+  try {
+    const { code, record, arrived } = await measured({});
+    assert.equal(code, 1);
+    assert.deepEqual([record.chainId, record.set, record.sender.countAtLatest], ['31337', null, null]);
+    assert.deepEqual(record.measurement.missing, ['the set: refused (-32000)']);
+    assert.equal(record.requests.total, arrived);
+  } finally {
+    proxy.rule('eth_call', null);
+  }
+});
+
+test("a failure of the sender's count at the latest: the count stays null and is named; the run goes on, and nothing is filled in", async () => {
+  proxy.rule('eth_getTransactionCount', { kind: 'refuseIf', refuse: (params) => params[1] === 'latest', code: -32000, message: 'refused by the test' });
+  try {
+    const { code, record } = await measured({});
+    assert.equal(code, 1);
+    assert.equal(record.sender.countAtLatest, null);
+    assert.deepEqual(record.nonce, { standIn: null, searched: [] });
+    assert.ok(record.measurement.missing.includes("the sender's count at the latest: refused (-32000)"), JSON.stringify(record.measurement.missing));
+    assert.deepEqual([record.measurement.complete, record.largest.M, record.cap.bytes], [false, null, null]);
+    assert.equal(record.probe?.tries, 300, 'the rows after it ran');
+  } finally {
+    proxy.rule('eth_getTransactionCount', null);
+  }
+});
