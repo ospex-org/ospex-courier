@@ -1,3 +1,4 @@
+import { pathToFileURL } from 'node:url';
 import type { Hex } from 'viem';
 import { HOLD_POINTS, type HoldPoint, type LaneHooks } from '../../courier/check/hooks';
 import { StartupRefused, startService } from '../../courier/startup';
@@ -17,8 +18,11 @@ interface SignerFault {
   substitute?: 'look-alike' | 'earlier' | null;
   /** Try to change the sealed send in place before the signer reads it: its listed quotes reordered, one swapped for another, its gas. */
   tamper?: 'reorder' | 'swap' | 'gas' | null;
-  /** The envelope's target or value, changed inside the signing path with every other input valid. */
-  envelope?: { to?: string; value?: string } | null;
+  /**
+   * The envelope's target, value or selector, changed inside the signing path with every other input valid. `data` is
+   * a selector, four bytes, put in place of the call's own; the call's arguments are kept.
+   */
+  envelope?: { to?: string; value?: string; data?: string } | null;
 }
 
 type Message =
@@ -100,6 +104,9 @@ function tamperWith(checked: unknown, how: NonNullable<SignerFault['tamper']>): 
 
 const hooks: LaneHooks = {
   at(point: HoldPoint, bet: Hex | null): Promise<void> {
+    // Every point reached is told to the test, armed or not, before any hold: a count at the reservation's boundary,
+    // and at each other point, that never holds the runner.
+    send({ type: 'reached', point, bet });
     const left = armed.get(point) ?? 0;
     if (left <= 0) return Promise.resolve();
     armed.set(point, left - 1);
@@ -129,7 +136,12 @@ const hooks: LaneHooks = {
     envelope: (e) => {
       const f = signerFault.envelope;
       if (f === undefined || f === null) return e;
-      return { ...e, ...(f.to === undefined ? {} : { to: f.to as `0x${string}` }), ...(f.value === undefined ? {} : { value: BigInt(f.value) }) };
+      return {
+        ...e,
+        ...(f.to === undefined ? {} : { to: f.to as `0x${string}` }),
+        ...(f.value === undefined ? {} : { value: BigInt(f.value) }),
+        ...(f.data === undefined ? {} : { data: `${f.data}${e.data.slice(10)}` as `0x${string}` }),
+      };
     },
     // Every signed attempt, at once: its bytes go to the test over the channel, never to the process's output, beside
     // the fields of the sealed send the signer was handed for it, read as it signs.
@@ -142,7 +154,21 @@ const hooks: LaneHooks = {
 
 const FORCED_EXIT_MS = 10_000;
 
-startService(process.env, { hooks }).then(
+// A test authority standing in for db/database-ca.pem: the file the setting COURIER_TEST_PINNED_CA names, which only
+// this start file reads. The production start file passes none.
+const pinnedStandIn = (process.env.COURIER_TEST_PINNED_CA ?? '').trim();
+
+// The node's recheck on a test's schedule: the setting COURIER_TEST_RECHECK_MS, `first,cap` in milliseconds (for
+// example `200,1600`), in place of 15 s doubling to 600 s. Only this start file reads it.
+const recheckMs = (process.env.COURIER_TEST_RECHECK_MS ?? '').trim();
+const recheck = (() => {
+  if (recheckMs === '') return undefined;
+  const [first, cap] = recheckMs.split(',').map(Number);
+  if (first === undefined || cap === undefined || !Number.isInteger(first) || !Number.isInteger(cap) || first <= 0 || cap < first) throw new Error('COURIER_TEST_RECHECK_MS is not first,cap in milliseconds');
+  return { firstMs: first, capMs: cap };
+})();
+
+startService(process.env, { hooks, ...(pinnedStandIn === '' ? {} : { pinnedAuthority: pathToFileURL(pinnedStandIn) }), ...(recheck === undefined ? {} : { recheck }) }).then(
   (service) => {
     console.log(`courier: listening on port ${service.port}, run ${service.run.id}`);
     const stop = (signal: string) => {

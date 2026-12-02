@@ -32,7 +32,7 @@ export interface Header {
   baseFee?: bigint;
 }
 
-export type NodeFailureKind = 'refused' | 'unreachable' | 'timeout' | 'malformed';
+export type NodeFailureKind = 'refused' | 'unreachable' | 'timeout' | 'malformed' | 'oversized';
 
 /** A request the node did not answer as asked. `code` is the JSON-RPC error's code where there was one. */
 export class NodeFailure extends Error {
@@ -85,6 +85,101 @@ function withheld(text: string): string {
   return text.replace(/[a-z][a-z0-9+.-]*:\/\/\S+/gi, '[url withheld]').slice(0, 200);
 }
 
+/**
+ * The most bytes of one answer the courier reads from its node, counted after decompression, on every path: an
+ * ordinary read and the hand-off's answer. One byte more is refused as `oversized` before any of it is parsed.
+ * It is set from the node's measurement, by the formula max(4 MiB, 2 × the largest answer measured, rounded up to a
+ * whole MiB).
+ */
+export const ANSWER_CAP_BYTES = 4_194_304;
+
+/** The detail of an answer refused at the cap. */
+export function oversizedDetail(cap: number): string {
+  return `the answer passed the cap of ${cap} bytes`;
+}
+
+export interface AnswerOptions {
+  /** measure:node's own larger bound only. */
+  answerCapBytes?: number;
+  /** measure:node only. */
+  onAnswer?: (seen: { method: string; bytes: number; envelope: 'result' | 'error' | 'both' | 'neither' }) => void;
+  /** measure:node only: counts and limits every attempt, before it is sent. A throw here sends nothing, and leaves as it is. */
+  beforeRequest?: (method: string) => void;
+  /** Called by readCapped once per completed decoded read, before any JSON parsing. */
+  onRead?: (seen: { method: string; bytes: number }) => void;
+  /** Called by readCapped when an answer passes the cap, before it throws. */
+  onOversized?: (method: string) => void;
+}
+
+/** What the reader does beside reading: the request's abort, and the mark's two callbacks. */
+interface ReadAround {
+  abort: () => void;
+  onRead?: AnswerOptions['onRead'];
+  onOversized?: AnswerOptions['onOversized'];
+}
+
+/**
+ * One reader for both paths: the answer's body as fetch decodes it, counted chunk by chunk as it arrives. Past `cap`
+ * bytes it cancels the stream, aborts the request and throws the `oversized` failure; the length the node declared is
+ * never read, so neither a false length nor a compressed body passes the count. An answer of exactly `cap` bytes is
+ * read. A completed read is reported once, by its decoded size, before anything parses it; an oversized, aborted or
+ * broken one is not.
+ */
+async function readCapped(response: Response, cap: number, method: string, around: ReadAround): Promise<string> {
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  if (response.body !== null) {
+    const reader = response.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > cap) {
+        await reader.cancel().catch(() => undefined);
+        around.abort();
+        around.onOversized?.(method);
+        throw new NodeFailure('oversized', method, null, oversizedDetail(cap));
+      }
+      chunks.push(value);
+    }
+  }
+  around.onRead?.({ method, bytes: total });
+  return Buffer.concat(chunks, total).toString('utf8');
+}
+
+/** The largest answer read since the process started, by its decoded size, and the count refused at the cap. */
+export interface AnswerMark {
+  capBytes: number;
+  largestBytes: number;
+  largestMethod: string | null;
+  oversized: number;
+}
+
+/**
+ * The web process's one mark on its answers, held in memory from its start: it rises only on a completed read larger
+ * than any before it, and says so in one line when that read is over half the cap; an answer refused at the cap only
+ * adds to the count. It refuses nothing, and nothing of it is written to the database.
+ */
+export function answerMark(capBytes: number, log: (line: string) => void): {
+  read(): AnswerMark;
+  onRead: NonNullable<AnswerOptions['onRead']>;
+  onOversized: NonNullable<AnswerOptions['onOversized']>;
+} {
+  const m: AnswerMark = { capBytes, largestBytes: 0, largestMethod: null, oversized: 0 };
+  return {
+    read: () => ({ ...m }),
+    onRead: (seen) => {
+      if (seen.bytes <= m.largestBytes) return;
+      m.largestBytes = seen.bytes;
+      m.largestMethod = seen.method;
+      if (seen.bytes * 2 > capBytes) log(`courier: the node's largest answer is now ${seen.bytes} bytes (${seen.method}), over half the cap of ${capBytes} bytes; nothing is refused`);
+    },
+    onOversized: () => {
+      m.oversized += 1;
+    },
+  };
+}
+
 export interface JsonRpc {
   /** One request. */
   request<T = unknown>(method: string, params: unknown[]): Promise<T>;
@@ -99,12 +194,15 @@ export interface JsonRpc {
 /**
  * A client on one URL. The time-out is per request, and it runs through the whole request: the headers, the body
  * and its decoding. It is cleared only when the request has its answer or has failed, so a node that sends its
- * headers and then holds the body is a failure of the request at the time-out, as one that sends nothing is.
+ * headers and then holds the body is a failure of the request at the time-out, as one that sends nothing is. Every
+ * answer's body is read up to the cap, on both paths (see `readCapped`).
  */
-export function createJsonRpc(url: string, timeoutMs = 10_000): JsonRpc {
+export function createJsonRpc(url: string, timeoutMs = 10_000, options: AnswerOptions = {}): JsonRpc {
   let id = 0;
+  const cap = options.answerCapBytes ?? ANSWER_CAP_BYTES;
   return {
     async request<T>(method: string, params: unknown[]): Promise<T> {
+      options.beforeRequest?.(method);
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       const aborted = (err: unknown) => controller.signal.aborted || (err as { name?: unknown })?.name === 'AbortError';
@@ -125,12 +223,33 @@ export function createJsonRpc(url: string, timeoutMs = 10_000): JsonRpc {
           controller.abort();
           throw new NodeFailure('refused', method, response.status, '');
         }
-        let body: unknown;
+        let text: string;
+        let bytes = 0;
         try {
-          body = await response.json();
+          text = await readCapped(response, cap, method, {
+            abort: () => controller.abort(),
+            onRead: (seen) => {
+              bytes = seen.bytes;
+              options.onRead?.(seen);
+            },
+            ...(options.onOversized === undefined ? {} : { onOversized: options.onOversized }),
+          });
         } catch (err) {
+          // The cap's own failure leaves as it is: an answer over the cap is oversized, whatever it holds.
+          if (err instanceof NodeFailure) throw err;
           if (aborted(err)) throw new NodeFailure('timeout', method, null, 'the answer\'s body did not arrive whole in time');
           throw new NodeFailure('malformed', method, null, 'the answer was not JSON');
+        }
+        let body: unknown;
+        try {
+          body = JSON.parse(text);
+        } catch {
+          options.onAnswer?.({ method, bytes, envelope: 'neither' });
+          throw new NodeFailure('malformed', method, null, 'the answer was not JSON');
+        }
+        if (options.onAnswer !== undefined) {
+          const has = (key: string) => typeof body === 'object' && body !== null && key in body;
+          options.onAnswer({ method, bytes, envelope: has('result') ? (has('error') ? 'both' : 'result') : has('error') ? 'error' : 'neither' });
         }
         if (typeof body !== 'object' || body === null) throw new NodeFailure('malformed', method, null, 'the answer was not an object');
         const { error, result } = body as { error?: { code?: unknown; message?: unknown; data?: unknown }; result?: unknown };
@@ -154,6 +273,7 @@ export function createJsonRpc(url: string, timeoutMs = 10_000): JsonRpc {
       }
     },
     async handOff(raw) {
+      options.beforeRequest?.('eth_sendRawTransaction');
       const expected = keccak256(raw).toLowerCase();
       const requestId = ++id;
       const controller = new AbortController();
@@ -179,8 +299,14 @@ export function createJsonRpc(url: string, timeoutMs = 10_000): JsonRpc {
         }
         let text: string;
         try {
-          text = await response.text();
-        } catch {
+          text = await readCapped(response, cap, 'eth_sendRawTransaction', {
+            abort: () => controller.abort(),
+            ...(options.onRead === undefined ? {} : { onRead: options.onRead }),
+            ...(options.onOversized === undefined ? {} : { onOversized: options.onOversized }),
+          });
+        } catch (err) {
+          // An answer over the cap is not known, and is marked so: the transaction is never handed off again for it.
+          if (err instanceof NodeFailure && err.kind === 'oversized') return { kind: 'unknown', oversized: true };
           return { kind: 'unknown' };
         }
         return readHandOff(text, requestId, expected);
@@ -431,9 +557,9 @@ export const NAMED_ERRORS: readonly NamedError[] = NAMED.map(([, words]) => word
 /**
  * The node's answer to the one hand-off: taken, bound to this request; or not known, with the list's fixed words where
  * the node's error named one. A named error is not known too: the words say which error the node gave, and nothing
- * more.
+ * more. An answer over the cap is not known, with `oversized`: nothing of it was read.
  */
-export type HandOff = { kind: 'taken' } | { kind: 'unknown'; words?: NamedError };
+export type HandOff = { kind: 'taken' } | { kind: 'unknown'; words?: NamedError; oversized?: true };
 
 /**
  * The node's answer to this request, read inside the client: this request's own answer only, JSON-RPC 2.0 with its id,

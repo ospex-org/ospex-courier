@@ -279,6 +279,29 @@ test('the node\'s answer lost: the request passed to the chain and its answer wi
   assert.deepEqual({ signed: counts().signed - before.signed, handOffs: counts().handOffs - before.handOffs }, { signed: 1, handOffs: 1 });
 });
 
+test('a stop that arrives after the hand-off does not stop the Cross: it lands and the bet reads filled; the same with the answer lost', async () => {
+  for (const lost of [false, true]) {
+    const how = lost ? 'the answer lost' : 'the answer taken';
+    await laneFree();
+    const before = counts();
+    const kept = stack.proxy.passAndHold('eth_sendRawTransaction');
+    const c = await quoteAndBet();
+    await kept.passed;
+    // The request has passed to the chain: then both roles are stopped, the bet by its bettor and the quote by its account.
+    const stops = [
+      await postStop(url(), stack.rig, c.B, stopMessage(c.B.address, [c.betHash as `0x${string}`])),
+      await postStop(url(), stack.rig, c.M, stopMessage(c.M.address, [c.quoteHash as `0x${string}`])),
+    ];
+    for (const s of stops) assert.equal(s.status, 200, `${how}: ${JSON.stringify(s.body)}`);
+    kept.release(lost ? { drop: true } : {});
+    const settled = await until(() => crossRow(c.betHash), (r) => r !== null && FINAL.includes(r.state), 90_000, 'the Cross');
+    assert.equal(settled?.state, 'confirmed', `${how}: ${JSON.stringify(settled)}`);
+    const record = await get(url(), `/v1/orders/${c.betHash}`);
+    assert.equal(record.body.state, 'confirmed', `${how}: the bet reads filled: ${JSON.stringify(record.body)}`);
+    assert.deepEqual({ signed: counts().signed - before.signed, handOffs: counts().handOffs - before.handOffs }, { signed: 1, handOffs: 1 }, how);
+  }
+});
+
 test('the node\'s answer a named error: the request passed to the chain, and the node\'s answer replaced by the named error "nonce too low"; the Cross is unknown with the error\'s fixed words alone, and the stop reads stopped with handOff state "uncertain"; the Cross fills and settles confirmed', async () => {
   await laneFree();
   const before = counts();

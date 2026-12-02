@@ -43,7 +43,7 @@ export interface Stack {
    */
   restartCourier(options?: { hooked?: boolean; holds?: string }): Promise<CourierProcess & { hooks?: HookControl }>;
   env: { DATABASE_URL: string; POLYGON_RPC_URL: string; SIGNPOST_ADDRESS: string; BETTING_ENTRY_ID: string; PUBLISHED_REPORTERS_FILE: string; COURIER_ADDRESS: string; COURIER_KEYSTORE_JSON: string; COURIER_KEYSTORE_PASSWORD: string };
-  /** A published list naming the rig's reporter: what the courier under test is given. */
+  /** A published list naming the rig's reporters: what the courier under test is given. */
   publishedListFile: string;
   close(): Promise<void>;
 }
@@ -99,6 +99,8 @@ export interface StackOptions {
    * to a hand-off its records hold, by the transaction's own bytes, once, and does not hold every hand-off to a send.
    */
   sendsApart?: { copies: string } | { unsent: string };
+  /** Two first-n reporters on the rig's games set, each copied by every game, and both on the published list. */
+  reporters?: 2;
 }
 
 export async function startStack(prefix: string, options: StackOptions = {}): Promise<Stack> {
@@ -107,6 +109,7 @@ export async function startStack(prefix: string, options: StackOptions = {}): Pr
     ...(options.coin === undefined ? {} : { coin: options.coin }),
     ...(options.blockTime === undefined ? {} : { blockTime: options.blockTime }),
     ...(options.keptStates === undefined ? {} : { keptStates: options.keptStates }),
+    ...(options.reporters === undefined ? {} : { reporters: options.reporters }),
   });
   const proxy = await startProxy(rig.url);
   const db = testServer();
@@ -116,7 +119,7 @@ export async function startStack(prefix: string, options: StackOptions = {}): Pr
   const relayed = new URL(url);
   relayed.hostname = '127.0.0.1';
   relayed.port = String(dbRelay.port);
-  const publishedListFile = publishedList([rig.addresses.reporter]);
+  const publishedListFile = publishedList(rig.addresses.reporters);
   // The key: the relay's sender on the rig, account 4 of the local chain's published test accounts, in the run's test
   // keystore, made in memory and handed to the courier's own process alone.
   const keystore = testKeystoreFor(rig.accounts.sender.address);

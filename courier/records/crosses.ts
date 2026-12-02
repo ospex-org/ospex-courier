@@ -160,10 +160,11 @@ export async function closeBeforeGate(on: Client, betHash: Hex, reason: 'STOPPED
 
 /**
  * The node's answer to the one hand-off, from handing off only: sent where it was taken, and unknown for every other
- * answer, a named error with its fixed words among them. Neither ends the Cross: no not-sent reason and no outcome's
- * time, and the lane, the reservation, the transaction and the hand-off stay as they are, for the settling.
+ * answer, a named error with its fixed words among them, and an answer over the cap, kept as `oversized`. Neither
+ * ends the Cross: no not-sent reason and no outcome's time, and the lane, the reservation, the transaction and the
+ * hand-off stay as they are, for the settling.
  */
-export async function writeAnswer(on: Client, betHash: Hex, answer: { kind: 'taken' } | { kind: 'unknown'; words?: string }): Promise<boolean> {
+export async function writeAnswer(on: Client, betHash: Hex, answer: { kind: 'taken' } | { kind: 'unknown'; words?: string; oversized?: true }): Promise<boolean> {
   const { rowCount } = await on.query(
     `UPDATE crosses SET state = $2, node_answer = $3, answered_at = now(), updated_at = now()
      WHERE bet_hash = $1 AND state = 'handing off'`,

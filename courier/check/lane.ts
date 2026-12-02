@@ -26,13 +26,16 @@ import { VERDICT } from './sentences';
 // The take at start makes this process the owner of every lane, puts each bet a
 // lane held back to waiting, finishes as STOPPED one a stop ended while it was
 // held, and frees the lanes. The runner is one per process, in memory, woken
-// and never timed: by the take, and by a bet this process admitted, after the
-// door's commit; by nothing else, so with no request nothing runs. A wake sets
-// a flag, which the runner reads again after a reservation that found nothing,
-// so a wake that comes as the runner ends is not lost.
+// and never timed: by the take, by a bet this process admitted, after the
+// door's commit, and by the node's gate as it opens; by nothing else, so with
+// no request nothing runs. A wake sets a flag, which the runner reads again
+// after a reservation that found nothing or found the node's gate shut, so a
+// wake that comes as the runner ends is not lost.
 //
 // Each reservation is one transaction: the lane's row locked, its epoch this
-// process's; the first waiting bet found with no lock; the bet made held by a
+// process's; while the node's gate is shut, no bet is reserved, a bet the take
+// put back to waiting included, though an open Cross is still settled from the
+// chain; the first waiting bet found with no lock; the bet made held by a
 // guarded update that judges it on its row after any wait, and that a stop's
 // mark makes lose; then the lane holds it under a new reservation number. A
 // lost update ends the transaction, and the next attempt is a new one. Each
@@ -57,7 +60,11 @@ export interface LaneDeps {
   store: Store;
   key: Address;
   run: Run;
-  check: Omit<CheckDeps, 'lane' | 'orders' | 'hooks' | 'courier'>;
+  /**
+   * The check's reads. Whether the node takes an override is the node's gate's verdict now, read once per bet as its
+   * check starts; whether the node is usable is the same verdict, read at each reservation before a waiting bet is taken.
+   */
+  check: Omit<CheckDeps, 'lane' | 'orders' | 'hooks' | 'courier' | 'overrideTaken'> & { overrideTaken: () => boolean; nodeUsable: () => boolean };
   hooks: LaneHooks;
   /** The one signer, opened at start. */
   signer: Pick<Signer, 'address' | 'signCross'>;
@@ -154,7 +161,8 @@ export function createLane(deps: LaneDeps): Lane {
   const marksAt = async (F: Header): Promise<void> => {
     await repairMarks({ pool: store.pool, chain: deps.check.chain, rpc: deps.check.rpc, set: deps.check.set }, F);
   };
-  const checkDeps: CheckDeps = { ...deps.check, courier: key, lane: store.lane, orders: store.orders, hooks, repairMarks: marksAt };
+  const { overrideTaken: overrideNow, nodeUsable, ...checkReads } = deps.check;
+  const checkDeps: Omit<CheckDeps, 'overrideTaken'> = { ...checkReads, courier: key, lane: store.lane, orders: store.orders, hooks, repairMarks: marksAt };
 
   const settlerFor = (laneKey: Address): Settler =>
     createSettler({
@@ -267,11 +275,11 @@ export function createLane(deps: LaneDeps): Lane {
 
   /**
    * One reservation: the bet it took and the reservation, null where the queue is empty, 'settle' where an open Cross,
-   * this lane's or another's, or a restore's hold must be dealt with first, or 'stop' where this process no longer
-   * owns the lane or the lane is shut. At most 33 attempts. What decides it is read with the lane's lock, in its one
-   * statement.
+   * this lane's or another's, or a restore's hold must be dealt with first, 'stop' where this process no longer owns
+   * the lane or the lane is shut, or 'shut' where the node's gate is shut. At most 33 attempts. What decides it is read
+   * with the lane's lock, in its one statement, and the gate's verdict after it.
    */
-  async function reserveOne(): Promise<Reserved | null | 'stop' | 'settle'> {
+  async function reserveOne(): Promise<Reserved | null | 'stop' | 'settle' | 'shut'> {
     for (let attempt = 1; attempt <= 33; attempt++) {
       const { client, done } = await laneClient(store.lane);
       try {
@@ -289,6 +297,12 @@ export function createLane(deps: LaneDeps): Lane {
         if (lane.heldBet !== null || lane.shutLine !== null) {
           await client.query('ROLLBACK');
           return 'stop';
+        }
+        // The node's gate shut: no bet is taken from the queue, though the take put it back to waiting. The gate's
+        // pass wakes the lane.
+        if (!nodeUsable()) {
+          await client.query('ROLLBACK');
+          return 'shut';
         }
         const bet = await firstWaitingBet(client);
         if (bet === null) {
@@ -317,7 +331,7 @@ export function createLane(deps: LaneDeps): Lane {
   async function checked(res: Reserved): Promise<CheckOutcome> {
     const bet = res.bet;
     try {
-      return await checkBet(checkDeps, bet, { epoch: epoch as bigint, reservation: res.reservation });
+      return await checkBet({ ...checkDeps, overrideTaken: overrideNow() }, bet, { epoch: epoch as bigint, reservation: res.reservation });
     } catch (err) {
       if (isDatabaseFailure(err)) throw err;
       deps.log(`lane: the check of a bet failed inside the courier (${err instanceof Error ? err.name : typeof err})`);
@@ -747,8 +761,10 @@ export function createLane(deps: LaneDeps): Lane {
         if (cross === null || cross.state !== 'handing off') {
           recorded = 'lost';
         } else {
-          // Taken, or not known: a named error keeps only its fixed words, and neither ends the Cross.
-          const kept: HandOff = answer.kind === 'taken' ? { kind: 'taken' } : answer.words === undefined ? { kind: 'unknown' } : { kind: 'unknown', words: answer.words };
+          // Taken, or not known: a named error keeps only its fixed words, an answer over the cap keeps that it was, and
+          // neither ends the Cross. Nothing here hands it off again.
+          const kept: HandOff =
+            answer.kind === 'taken' ? { kind: 'taken' } : answer.oversized === true ? { kind: 'unknown', oversized: true } : answer.words === undefined ? { kind: 'unknown' } : { kind: 'unknown', words: answer.words };
           await writeAnswer(client, bet, kept);
           const facts = { txHash: signed.hash, nonce: signed.fields.nonce.toString(), handOffs: 1, answer: kept };
           if (kept.kind === 'taken') await line(client, res.bet, 'cross sent', 'TAKEN', facts);
@@ -846,6 +862,11 @@ export function createLane(deps: LaneDeps): Lane {
           continue;
         }
         settledJustNow = false;
+        if (r === 'shut') {
+          // The bets wait for the node's gate. Read after the reservation: the gate's wake, if it came meanwhile, is not lost.
+          if (!flag) break;
+          continue;
+        }
         if (r === null) {
           await hooks.at('after-empty-reservation', null);
           // Read after the reservation that found nothing: a wake that came meanwhile is not lost.

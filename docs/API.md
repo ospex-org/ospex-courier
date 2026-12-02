@@ -128,7 +128,7 @@ budget, and whatever becomes of it is a line in the records.
 | -- | -- | -- |
 | 1 | The body's shape: exactly `role`, `order`, `signature`; the ten fields, each of its type; the body within its size. | `400 INVALID_PARAM`; `413 BODY_TOO_LARGE` |
 | 2 | The caller's minute: 600 requests a minute from one network address. | `429 RATE_LIMIT_EXCEEDED`, with `retry-after` |
-| after 2 | The node's gate, for any order: the node passed the check made at this process's start (part 5). Read from what the process holds, before anything is read or charged. "The courier's node failed the check made when the courier started, so the courier takes no order until it restarts on a node that passes. Nothing was recorded." | `503 NODE_UNUSABLE` |
+| after 2 | The node's gate, for any order: one complete required check passed in this process. The check is made at start; while it fails, it is made again 15 seconds after a failed check, then 30, doubling to every 10 minutes. The held verdict is read before anything is read or charged. The recheck opens only this gate, not an independent hold. "The courier's node failed its check, so the courier takes no order now. The check runs again by itself. Read node.recheck on /v1/status for its progress; send the order again when node.usable is true. Nothing was recorded." | `503 NODE_UNUSABLE` |
 | 3 | The order's own rules, as the contract has them: the price a tick from 101 to 10,100; the stake above zero and in whole lots of 100; the minimum fill not above the stake; the market contract one of the set's three; the line within 1,000,000 ticks, a moneyline's zero, a total's not negative. | `422 PRICE_OUT_OF_RANGE`, `STAKE_NOT_IN_LOTS`, `MIN_FILL_ABOVE_STAKE`, `UNKNOWN_MARKET_CONTRACT`, `INVALID_LINE` |
 | 4 | The signature: in the form the chain takes, and, for an order the account signs itself, the account's. | `422 BAD_SIGNATURE` |
 | 5 | The hash on record already: a repeat is answered with the record, the first answer whole. | `200`; under the other role, `409 ROLE_CONFLICT` |
@@ -198,6 +198,9 @@ transaction took, in a final block, is `replaced`. No timer closes a Cross, and 
 outcome the bet's total filled at that final block is read and recorded with it. A reverted Cross's reason comes from
 one trace of the transaction, and an account is named only where that trace shows its own act; the courier never
 runs the transaction again to guess.
+The trace names no block: the courier trusts its node to trace the transaction in the block its receipt names. To check a reason, trace the same transaction on another node.
+
+The courier reads at most 4,194,304 bytes of any one answer from its node, counted after decompression. A longer answer is refused as `oversized`. If a required read is blocked by the cap, reconciliation stays unresolved and the failure is reported. A hand-off's answer over the cap leaves the Cross unknown; it is never handed off again. It is reconciled from the chain when the required evidence can be read. An already handed-off transaction may still fill and spend gas while the courier waits.
 
 `GET /v1/orders/{hash}` for a bet:
 
@@ -659,6 +662,8 @@ All public, and each bounded: no read returns a list without a limit.
   that slot is taken; a call whose answer depends on the block's time, at two hashes of two times; the finalized
   tag; and the latest block's base fee and the tip the node suggests, which a Cross's fees are set from. While the
   node fails one the check needs, the door takes no order.
+  `node.answers`: `capBytes`, the most bytes the courier reads of one answer from its node; `largestBytes` and `largestMethod`, the largest answer it has read since this process started, counted after decompression, and its method (`0` and `null` before the first); `oversized`, the count of answers refused as over the cap since the start.
+  `node.recheck`: `state` (`not needed`, `waiting`, `checking`, `passed` or `stopped`); `rechecks`, the count made since this process started; `nextAt`, when the next is due, or null; `openedAt`, when a passing recheck opened the gate, or null; and `last`, the last recheck's whole result, or null before the first.
 - `GET /v1/runs?after=&limit=`: the runs of the process, 100 to a page.
 - `GET /v1/book?gameId=[&after=scorer:lineTicks&limit=]`: the markets of a game that hold a live quote, 100 to a
   page, each side's count, at one block named by number, hash and time, with the final block beside it.
@@ -737,7 +742,7 @@ stops at: none is claimed.
 | `TOO_MANY_QUOTES` | 422 | the door | The account's sixteen on that side of that market. |
 | `ABOVE_CAP`, `EXPIRY_TOO_FAR` | 422 | the door, a bet | The stake above the cap; the expiry more than 30 seconds past the chain's time. |
 | `QUEUE_FULL` | 503 | the door, a bet | Two of the account's bets, or 32 in all, wait their turn. |
-| `NODE_UNUSABLE` | 503 | the door, any order | The node failed the check made at this process's start. |
+| `NODE_UNUSABLE` | 503 | the door, any order | No complete required check of the node has passed in this process; the courier checks it again by itself. |
 | `NOT_TAKING_BETS` | 503 | the door, a bet | This process does not own the lane, or has stopped taking bets. |
 | `BET_LAPSED`, `NO_DEPTH`, `ONLY_YOUR_OWN_QUOTES`, `NOT_ENOUGH_DEPTH`, `DEPTH_BEYOND_BOUND`, `CANNOT_PAY`, `COURIER_CANNOT_SEND`, `CROSS_WOULD_REVERT`, `CROSS_TOO_LARGE`, `COURIER_FAULT`, `STOPPED` | — | a bet's verdict (part 3a) | What the bet's check found. |
 | `CANCELLED`, `GRANT_GONE`, `BAD_SIGNATURE`, `AGENT_STAKE_ABOVE_CAP`, `LINE_NOT_IN_GRANT`, `FILLED`, `NOT_REGISTERED`, `ABOVE_CAP`, `UNKNOWN_GAME`, `NO_WRITTEN_START`, `REPORTERS_NOT_THE_PUBLISHED_LIST`, `GAME_ENDED`, `BETS_CLOSED` | — | also a bet's verdict (part 3a) | The door's code, found again at the check's block. |

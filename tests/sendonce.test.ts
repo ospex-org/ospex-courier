@@ -13,7 +13,8 @@ import { outcomes, postStop as postStopFrom, stopMessage } from './support/stops
 // Send once, across the lives of the process: the courier killed with no chance
 // to clean up at each point where it can stop, a commit whose acknowledgement
 // is lost, and a stop recorded before a kill. Two processes on one database and
-// one key are in a file of their own (tests/sendonce-two.test.ts). Signatures
+// one key are in a file of their own (tests/sendonce-two.test.ts), and so is a
+// Cross's record before its hand-off (tests/sendonce-record.test.ts). Signatures
 // are counted at the signer in test memory across every process's life;
 // hand-offs at the proxy, which outlives the courier. Each case ends with its
 // bet's record final and the next bet sent and filled.

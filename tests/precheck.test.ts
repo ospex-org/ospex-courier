@@ -548,7 +548,9 @@ test("one block: a node that fails the check made at the courier's start. It ans
   proxy.rule('eth_estimateGas', { kind: 'rewrite', params: lying });
   let started: (CourierProcess & { hooks?: HookControl }) | null = null;
   try {
-    started = await stack.restartCourier({ hooked: true });
+    // The recheck's schedule set so long that no recheck runs in this case: the door stays as the start check left it.
+    await stack.courier.stop();
+    started = stack.courier = await startHookedCourier({ ...stack.env, COURIER_TEST_RECHECK_MS: '3600000,3600000' });
     const status = await get(started.url, '/v1/status');
     assert.equal((status.body.node as { usable: boolean }).usable, false);
     const M = await freshAccount();
@@ -561,7 +563,7 @@ test("one block: a node that fails the check made at the courier's start. It ans
       const answer = await postOrder(started.url, rig, M, role, order as Order);
       assert.equal(answer.status, 503, JSON.stringify(answer.body));
       assert.equal(answer.body.code, 'NODE_UNUSABLE');
-      assert.equal(answer.body.error, "The courier's node failed the check made when the courier started, so the courier takes no order until it restarts on a node that passes. Nothing was recorded.");
+      assert.equal(answer.body.error, "The courier's node failed its check, so the courier takes no order now. The check runs again by itself. Read node.recheck on /v1/status for its progress; send the order again when node.usable is true. Nothing was recorded.");
     }
     assert.equal((await pool.query('SELECT count(*)::int AS n FROM orders WHERE account = $1', [M.address.toLowerCase()])).rows[0].n, 0, 'no row');
   } finally {
@@ -1496,6 +1498,39 @@ test('NO_DEPTH and ONLY_YOUR_OWN_QUOTES, each with its sentence: a bet with no q
   );
 });
 
+test("the same bet with its own quote still present and a second funded, registered account's eligible quote beside it fills only against the other account", async () => {
+  const market = ownMarket();
+  const B = await freshAccount();
+  const M = await freshAccount();
+  // The bettor's own quote first, so the book's order would list it first, and the other account's at the same price.
+  const own = await quoteOn(B, market, { oddsTick: 200 });
+  const other = await quoteOn(M, market, { oddsTick: 200 });
+  const before = { B: await balanceOf(B.address), M: await balanceOf(M.address) };
+  const bet = await betOn(B, market, { oddsTick: 200 });
+  const record = await judged(bet.hash);
+  assert.equal(record.state, 'confirmed', JSON.stringify(record));
+  // One leg, the other account's quote; the bettor's own quote is in no leg.
+  assert.deepEqual(legsOf(record), [other.hash.toLowerCase()]);
+  assert.ok(!legsOf(record).includes(own.hash.toLowerCase()), 'no leg is the bettor\'s own quote');
+  // The coin moved by the receipt's pulls, from the bettor and the other account only, and by nothing else.
+  const pulls = pullsOf(record);
+  assert.deepEqual(Object.keys(pulls).sort(), [B.address.toLowerCase(), M.address.toLowerCase()].sort(), JSON.stringify(pulls));
+  assert.deepEqual(
+    { B: before.B - (await balanceOf(B.address)), M: before.M - (await balanceOf(M.address)) },
+    { B: BigInt(pulls[B.address.toLowerCase()] as string), M: BigInt(pulls[M.address.toLowerCase()] as string) },
+  );
+  // No self-leg anywhere in the bet's lines.
+  assert.ok(!JSON.stringify(await linesOf(bet.hash)).includes('SelfLeg'), 'no self-leg in the bet\'s lines');
+  // The model behind the candidate query, handed a leg directly: one whose resting account is the taking account is
+  // refused as the courier's own fault, and the same leg from the other account is computed.
+  const { PullModel, SelfLeg } = await import('../courier/check/pull');
+  const read = { records: { riskA: 0n, profitA: 0n, riskB: 0n, profitB: 0n }, held: 0n, balance: 10n ** 12n, allowance: 10n ** 12n };
+  const model = new PullModel(new Map([[B.address.toLowerCase(), read], [M.address.toLowerCase(), read]]), B.address, 1);
+  const leg = { makerSide: 0 as const, makerRisk: 10_000n, takerRisk: 10_000n };
+  assert.throws(() => model.try({ ...leg, maker: B.address }), SelfLeg, 'a leg of the taking account is refused');
+  assert.deepEqual(model.try({ ...leg, maker: M.address }), { pull: 10_000n, canPay: true }, "the other account's leg is computed");
+});
+
 test("NOT_ENOUGH_DEPTH, and the minimum's two edges: a bet of 10,000 with a minimum of 9,900 against 5,000 of depth is refused with what fills and what it asks; the same bet with 9,900 filled on chain fills its last 100, ready; a quote of 10,000 with a minimum of 9,900 and 100 left is listed for its last 100", async () => {
   const market = ownMarket();
   await quoteOn(await freshAccount(), market, { oddsTick: 200, riskAmount: 5_000n });
@@ -1845,6 +1880,31 @@ test("the game at H, each with its sentence: a game scored between the bet's pos
   assert.deepEqual({ state: noStart.state, code: v3.code, error: v3.error }, { state: 'refused', code: 'NO_WRITTEN_START', error: `At block ${v3.n}, game ${unstarted} has no written start yet; the courier carries a game once its start is written. Nothing was sent.` });
 });
 
+test("a set whose games copy two reporters, both on the published list: a bet is taken at the check", async () => {
+  const two = await startStack('precheck_reporters', { hooked: true, reporters: 2 });
+  two.proxy.finalFollows(0n);
+  try {
+    const r = two.rig;
+    assert.equal(r.addresses.reporters.length, 2);
+    const M = r.account(40);
+    const B = r.account(41);
+    await r.fund(M);
+    await r.fund(B);
+    const T = await r.time();
+    const market = { scorer: r.addresses.spread, lineTicks: -65 };
+    const q: Order = { ...orderOn(r, M, { expiry: T + 600n, oddsTick: 200, riskAmount: 100_000n, ...market }), positionType: 0 };
+    assert.equal((await postOrder(two.courier.url, r, M, 'rest', q)).status, 201);
+    const bet: Order = { ...orderOn(r, B, { expiry: T + 25n, oddsTick: 200, riskAmount: 10_000n, ...market }), positionType: 1 };
+    const posted = await postOrder(two.courier.url, r, B, 'take', bet);
+    assert.equal(posted.status, 202, JSON.stringify(posted.body));
+    const record = await judged(posted.body.orderHash as string, two.courier.url);
+    // Taken at the check, sent and mined: the game's two reporters are the published list at H.
+    assert.equal(record.state, 'confirmed', JSON.stringify(record));
+  } finally {
+    await two.close();
+  }
+});
+
 test("the game's reporters at H: a bet admitted by a courier whose published list names the game's reporter, then checked by one started on a list that names another, is REPORTERS_NOT_THE_PUBLISHED_LIST, with its sentence", async () => {
   // The stack's courier holds a set-up bet, so the bet under test waits; then it is stopped there, and a courier on
   // another published list takes the lane and checks both.
@@ -1924,6 +1984,18 @@ test('a cancel on chain between a quote\'s post and the bet: the quote is not li
   assert.deepEqual(rows[0], { ended: 'cancelled', ended_block: v.n });
   const page = await get(url(), `/v1/book?gameId=${rig.gameId}&scorer=${market.scorer}&lineTicks=${market.lineTicks}&side=A`);
   assert.deepEqual(((page.body.sides as Record<string, { quotes: unknown[] }>).A?.quotes ?? []).length, 0);
+});
+
+test("a floor raised on chain between a quote's post and the bet: the quote is not listed, and it is marked cancelled at the check's block", async () => {
+  const market = ownMarket();
+  const M = await freshAccount();
+  const q = await quoteOn(M, market);
+  await raiseFloor(rig, M, M.address, q.order, q.order.nonce + 1n);
+  const record = await judged((await betOn(await freshAccount(), market)).hash);
+  const v = verdictOf(record);
+  assert.equal(v.code, 'NO_DEPTH', JSON.stringify(record));
+  const { rows } = await pool.query<{ ended: string; ended_block: string }>('SELECT ended, ended_block::text FROM orders WHERE hash = $1', [q.hash.toLowerCase()]);
+  assert.deepEqual(rows[0], { ended: 'cancelled', ended_block: v.n });
 });
 
 test("an agent's bet and its grant at H: the grant ending at T + 1 is GRANT_GONE; ending at T + 2 the bet is checked; and a grant that reads otherwise at H (the chain taken back and the grant made again to another agent) refuses the bet with the grant's own code, while a quote under such a grant is not listed and not marked", async () => {

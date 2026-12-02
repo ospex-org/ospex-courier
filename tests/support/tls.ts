@@ -8,20 +8,27 @@ import { TLSSocket } from 'node:tls';
 
 // A TLS front for the test Postgres, so the store's certificate check is
 // proved against a test authority: the front holds a server certificate
-// issued by authority A for "localhost", answers the client's SSLRequest with
-// "S", completes the TLS handshake, and pipes the plain bytes to the real
-// server. The store, given authority A, connects; given authority B, it is
-// refused. The certificates are made with openssl when the test runs, and
-// live only in a temporary folder.
+// issued by authority A, answers the client's SSLRequest with "S", completes
+// the TLS handshake, and pipes the plain bytes to the real server. The store,
+// given authority A, connects; given authority B, it is refused. A issues
+// three server certificates: one for "localhost" (and 127.0.0.1), one for the
+// address 127.0.0.2 alone, and one for another host, db.example.test, that
+// names neither. A front listens on 127.0.0.1, or on 127.0.0.2: an address of
+// this machine that the courier does not count as on it. The certificates are
+// made with openssl when the test runs, and live only in a temporary folder.
 
 export interface TestAuthorities {
   /** Authority A, which issued the front's certificate: PEM. */
   authorityA: string;
   /** Authority B, which issued nothing the front presents: PEM. */
   authorityB: string;
+  /** A certificate from A for localhost and 127.0.0.1. */
   serverCert: string;
   serverKey: string;
-  /** A certificate from A for another name, for the hostname check. */
+  /** A certificate from A for the address 127.0.0.2 alone. */
+  ipCert: string;
+  ipKey: string;
+  /** A certificate from A for another host, db.example.test, which names neither localhost nor an address: the hostname check. */
   otherNameCert: string;
   otherNameKey: string;
   dir: string;
@@ -31,7 +38,7 @@ function openssl(args: string[], cwd: string): void {
   execFileSync('openssl', args, { cwd, stdio: ['ignore', 'ignore', 'pipe'] });
 }
 
-/** Makes the two authorities and the server certificate. Needs `openssl` on the PATH; fails, and does not skip, without it. */
+/** Makes the two authorities and A's three server certificates. Needs `openssl` on the PATH; fails, and does not skip, without it. */
 export function makeAuthorities(): TestAuthorities {
   const dir = mkdtempSync(join(tmpdir(), 'courier-tls-'));
   const ten_years = '3650';
@@ -40,8 +47,11 @@ export function makeAuthorities(): TestAuthorities {
   writeFileSync(join(dir, 'server.ext'), 'subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=CA:FALSE\n');
   openssl(['req', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'server.key', '-out', 'server.csr', '-subj', '/CN=localhost'], dir);
   openssl(['x509', '-req', '-in', 'server.csr', '-CA', 'a.pem', '-CAkey', 'a.key', '-CAcreateserial', '-out', 'server.pem', '-days', ten_years, '-extfile', 'server.ext'], dir);
-  writeFileSync(join(dir, 'other.ext'), 'subjectAltName=DNS:database.example\nbasicConstraints=CA:FALSE\n');
-  openssl(['req', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'other.key', '-out', 'other.csr', '-subj', '/CN=database.example'], dir);
+  writeFileSync(join(dir, 'ip.ext'), 'subjectAltName=IP:127.0.0.2\nbasicConstraints=CA:FALSE\n');
+  openssl(['req', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'ip.key', '-out', 'ip.csr', '-subj', '/CN=127.0.0.2'], dir);
+  openssl(['x509', '-req', '-in', 'ip.csr', '-CA', 'a.pem', '-CAkey', 'a.key', '-CAcreateserial', '-out', 'ip.pem', '-days', ten_years, '-extfile', 'ip.ext'], dir);
+  writeFileSync(join(dir, 'other.ext'), 'subjectAltName=DNS:db.example.test\nbasicConstraints=CA:FALSE\n');
+  openssl(['req', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'other.key', '-out', 'other.csr', '-subj', '/CN=db.example.test'], dir);
   openssl(['x509', '-req', '-in', 'other.csr', '-CA', 'a.pem', '-CAkey', 'a.key', '-CAcreateserial', '-out', 'other.pem', '-days', ten_years, '-extfile', 'other.ext'], dir);
   const read = (name: string) => readFileSync(join(dir, name), 'utf8');
   return {
@@ -49,6 +59,8 @@ export function makeAuthorities(): TestAuthorities {
     authorityB: read('b.pem'),
     serverCert: read('server.pem'),
     serverKey: read('server.key'),
+    ipCert: read('ip.pem'),
+    ipKey: read('ip.key'),
     otherNameCert: read('other.pem'),
     otherNameKey: read('other.key'),
     dir,
@@ -64,8 +76,8 @@ export interface TlsFront {
   close(): Promise<void>;
 }
 
-/** A TLS front on a free port, presenting `cert`, piping to the plain Postgres at `upstreamPort` on this machine. */
-export async function startTlsFront(upstreamPort: number, cert: string, key: string): Promise<TlsFront> {
+/** A TLS front on a free port of `host`, presenting `cert`, piping to the plain Postgres at `upstreamPort` on this machine. */
+export async function startTlsFront(upstreamPort: number, cert: string, key: string, host = '127.0.0.1'): Promise<TlsFront> {
   const front = { port: 0, handshakes: 0 } as TlsFront;
   const sockets = new Set<Socket>();
   const server: Server = createServer((socket) => {
@@ -91,7 +103,7 @@ export async function startTlsFront(upstreamPort: number, cert: string, key: str
     });
     socket.on('error', () => socket.destroy());
   });
-  server.listen(0, '127.0.0.1');
+  server.listen(0, host);
   await once(server, 'listening');
   const address = server.address();
   front.port = typeof address === 'object' && address !== null ? address.port : 0;

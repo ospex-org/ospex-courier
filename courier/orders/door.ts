@@ -33,8 +33,8 @@ export interface DoorDeps {
   store: Store;
   chain: ChainReader;
   set: BettingSet;
-  /** The node's verdict from the check made at this process's start: while it is not usable, no order is taken. */
-  node: Pick<NodeCheck, 'usable'>;
+  /** The node's gate: the verdict it holds now, the start's or a passing recheck's. While it is not usable, no order is taken. */
+  node: () => Pick<NodeCheck, 'usable'>;
   /** The lane: check 17 for a bet, and the wake after a bet's commit. */
   lane: Pick<Lane, 'admits' | 'wake'>;
   run: Run;
@@ -252,9 +252,9 @@ export async function postOrder(deps: DoorDeps, raw: unknown): Promise<HttpAnswe
 
   // 2 is the caller's minute, taken by the service before any route.
 
-  // The node's gate, for every order: the node failed the check made at this process's start, so no order is taken
-  // until a process starts on a node that passes. Before anything is read or charged, and nothing is recorded.
-  if (!deps.node.usable) return counted(refusal(503, 'NODE_UNUSABLE', DOOR.NODE_UNUSABLE));
+  // The node's gate, for every order: no complete required check of the node has passed in this process, so no order
+  // is taken; the check is made again by itself. Before anything is read or charged, and nothing is recorded.
+  if (!deps.node().usable) return counted(refusal(503, 'NODE_UNUSABLE', DOOR.NODE_UNUSABLE));
 
   // 3. The order's own rules, as the contract has them.
   const rules = checkOrderRules(order, deps.set);

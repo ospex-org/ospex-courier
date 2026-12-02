@@ -1,5 +1,6 @@
 import { createServer, request as httpRequest, type Server } from 'node:http';
 import { once } from 'node:events';
+import { gzipSync } from 'node:zlib';
 import { keccak256, type Hex } from 'viem';
 import { answerOf, callOf, headerFor, headerOf, heldChecked, isMulticall, namedBy, openJournal, probeDiffers, probeOf, refOf, starting, takeHeld, type JournalEntry } from './journal';
 
@@ -21,7 +22,7 @@ export interface Counted {
   /** The answer's bytes once answered; 0 while the request is still being answered. */
   answerBytes: number;
   /** How the proxy dealt with it: `arrived` until it has been answered. */
-  how: 'arrived' | 'passed' | 'refused' | 'answered' | 'held' | 'dropped' | 'withheld' | 'passedThenRefused' | 'stalledBody';
+  how: 'arrived' | 'passed' | 'refused' | 'answered' | 'held' | 'dropped' | 'withheld' | 'passedThenRefused' | 'stalledBody' | 'sized';
   /** A raw transaction's own bytes, as the request carried them, so that one transaction's requests are counted by its bytes. */
   sent?: string;
   /** Any other request's params, as it carried them: the block a count or a block's read names, among them. */
@@ -86,7 +87,37 @@ export type Rule =
    * it by its params (every request of the method without it): the node has the request, and the client hears a named
    * error. `forwarded` is told the chain's own answer to each, in the order they came.
    */
-  | { kind: 'passThenError'; code: number; message: string; when?: (params: unknown[]) => boolean; forwarded: (answer: string) => void };
+  | { kind: 'passThenError'; code: number; message: string; when?: (params: unknown[]) => boolean; forwarded: (answer: string) => void }
+  /** An answer of an exact size, decoded, written as `oversize` says (see ChainProxy.oversize). */
+  | ({ kind: 'oversize'; sent: SizedAnswer[]; left: number } & OversizeAsk);
+
+/** What `oversize` answers with: its size decoded, its encoding, its length, and what the answer is. */
+export interface OversizeAsk {
+  /** The answer's size after decoding, exactly. */
+  bytes: number;
+  /** `gzip`: sent compressed, with content-encoding gzip, so the bytes on the wire are fewer than `bytes`. */
+  encoding: 'identity' | 'gzip';
+  /** `true`: the true length of the bytes sent (for gzip, the encoded length). `absent`: chunked, with none. */
+  length: 'true' | 'absent';
+  /** The request is passed on to the chain first, so a hand-off lands; then its answer is replaced. */
+  forward?: boolean;
+  /** The answer's member: `result` unless the test names another, as a misspelled one. */
+  key?: string;
+  /** `not json`: the answer is `bytes` bytes of text that is not JSON at all. */
+  body?: 'json' | 'not json';
+  /** Only the requests `when` picks by their params; the others pass as if no rule stood. */
+  when?: (params: unknown[]) => boolean;
+  /** How many requests are answered so, then the rule is lifted. Every request without it. */
+  times?: number;
+}
+
+/** One answer `oversize` wrote: its size decoded and on the wire, and whether the whole of it went out before the connection closed. */
+export interface SizedAnswer {
+  decoded: number;
+  onWire: number;
+  /** True once every byte was handed to the connection and it finished; false where the client closed it first. */
+  whole: Promise<boolean>;
+}
 
 export interface ChainProxy {
   url: string;
@@ -154,6 +185,13 @@ export interface ChainProxy {
    * hears a named error. `forwarded` holds the chain's own answers, in the order they came; `stop` lifts the rule.
    */
   passThenError(method: string, error: { code: number; message: string }, when?: (params: unknown[]) => boolean): { forwarded: unknown[]; stop(): void };
+  /**
+   * The requests of the method are answered with a JSON-RPC answer whose size after decoding is exactly `bytes`: its
+   * `result` a string padded to fit (or the member `key` names), or text that is not JSON. `gzip` sends it compressed;
+   * `length: 'true'` declares the true length of the bytes sent, `absent` sends it chunked. With `forward`, the chain
+   * has the request first. `sent` holds each answer as it was written, in order; `stop` lifts the rule.
+   */
+  oversize(ask: OversizeAsk & { method: string }): { sent: SizedAnswer[]; stop(): void };
   close(): Promise<void>;
 }
 
@@ -259,9 +297,22 @@ export async function startProxy(upstreamUrl: string): Promise<ChainProxy> {
     return { text: await upstream(raw ?? JSON.stringify({ ...req, params })), standIn: false };
   }
 
-  async function answerOne(req: JsonRpcRequest, raw: string): Promise<{ text: string | null; how: Counted['how']; stall?: Promise<void> }> {
+  async function answerOne(req: JsonRpcRequest, raw: string): Promise<{ text: string | null; how: Counted['how']; stall?: Promise<void>; sized?: Extract<Rule, { kind: 'oversize' }> }> {
     const params = req.params ?? [];
     const rule = rules.get(req.method);
+    if (rule?.kind === 'oversize' && (rule.when === undefined || rule.when(params))) {
+      rule.left -= 1;
+      if (rule.left <= 0) {
+        rules.delete(req.method);
+        changed(`${req.method}: the rule oversize spent`);
+      }
+      if (rule.forward === true) await upstream(raw);
+      if (rule.body === 'not json') return { text: 'x'.repeat(rule.bytes), how: 'sized', sized: rule };
+      const head = `{"jsonrpc":"2.0","id":${JSON.stringify(req.id)},"${rule.key ?? 'result'}":"`;
+      const pad = rule.bytes - Buffer.byteLength(head) - 2;
+      if (pad < 0) throw new Error(`oversize: ${rule.bytes} bytes cannot hold the answer's own ${Buffer.byteLength(head) + 2}`);
+      return { text: `${head}${'0'.repeat(pad)}"}`, how: 'sized', sized: rule };
+    }
     if (rule?.kind === 'drop') return { text: null, how: 'dropped' };
     if (rule?.kind === 'dropOnce') {
       // One request only, never passed on: the rule goes as it arrives, so the next of the method passes as usual.
@@ -400,6 +451,11 @@ export async function startProxy(upstreamUrl: string): Promise<ChainProxy> {
             entry.how = answers[i]?.how ?? 'passed';
             entry.answeredAt = answeredAt;
           });
+          const sized = answers.find((a) => a.sized !== undefined)?.sized;
+          if (sized !== undefined) {
+            writeSized(res, text, sized);
+            return;
+          }
           const stall = answers.find((a) => a.stall !== undefined)?.stall;
           if (stall !== undefined) {
             // The whole length declared, half the body sent, and the rest held: the client waits for bytes that never come.
@@ -419,6 +475,41 @@ export async function startProxy(upstreamUrl: string): Promise<ChainProxy> {
       );
     });
   });
+  /**
+   * An answer of the size `oversize` asked, in pieces of 64 KiB as the connection takes them, so a client that stops
+   * reading and closes is seen: `whole` is false where the connection closed before every byte went out.
+   */
+  function writeSized(res: import('node:http').ServerResponse, text: string, ask: OversizeAsk & { sent: SizedAnswer[] }): void {
+    const plain = Buffer.from(text, 'utf8');
+    const body = ask.encoding === 'gzip' ? gzipSync(plain) : plain;
+    res.writeHead(200, {
+      'content-type': 'application/json',
+      ...(ask.encoding === 'gzip' ? { 'content-encoding': 'gzip' } : {}),
+      ...(ask.length === 'true' ? { 'content-length': String(body.length) } : {}),
+    });
+    let offset = 0;
+    let closed = false;
+    const whole = new Promise<boolean>((resolve) => {
+      res.once('close', () => {
+        closed = true;
+        resolve(res.writableFinished && offset >= body.length);
+      });
+    });
+    ask.sent.push({ decoded: plain.length, onWire: body.length, whole });
+    const pump = (): void => {
+      while (!closed && offset < body.length) {
+        const piece = body.subarray(offset, offset + 65_536);
+        offset += piece.length;
+        if (!res.write(piece)) {
+          res.once('drain', pump);
+          return;
+        }
+      }
+      if (!closed) res.end();
+    };
+    pump();
+  }
+
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const address = server.address();
@@ -548,6 +639,20 @@ export async function startProxy(upstreamUrl: string): Promise<ChainProxy> {
         stop: () => {
           changed(`${method}: the rule pass, then answer an error, lifted`);
           if (rules.get(method)?.kind === 'passThenError') rules.delete(method);
+        },
+      };
+    },
+    oversize(ask) {
+      const { method, ...rest } = ask;
+      const sent: SizedAnswer[] = [];
+      changed(`${method}: the rule oversize, ${ask.bytes} bytes decoded, ${ask.encoding}, length ${ask.length}`);
+      rules.set(method, { kind: 'oversize', sent, left: ask.times ?? Number.POSITIVE_INFINITY, ...rest });
+      arrivedAtRule.set(method, count(method));
+      return {
+        sent,
+        stop: () => {
+          changed(`${method}: the rule oversize lifted`);
+          if (rules.get(method)?.kind === 'oversize') rules.delete(method);
         },
       };
     },

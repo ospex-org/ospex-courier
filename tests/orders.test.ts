@@ -3,10 +3,11 @@ import { readFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { after, before, test } from 'node:test';
 import pg from 'pg';
-import { decodeFunctionData, decodeFunctionResult, encodeAbiParameters, encodeFunctionData, encodeFunctionResult, hashTypedData, keccak256, recoverTypedDataAddress, toBytes, type Abi, type Address, type Hex } from 'viem';
+import { decodeFunctionData, decodeFunctionResult, encodeAbiParameters, encodeFunctionData, encodeFunctionResult, getAddress, hashTypedData, keccak256, recoverTypedDataAddress, toBytes, type Abi, type Address, type Hex } from 'viem';
 import type { HDAccount } from 'viem/accounts';
 import { MATCHING_ABI, MULTICALL_ABI, MULTICALL_ADDRESS } from '../courier/chain/abi';
 import { floorKey, grantKey, type QuotesRead } from '../courier/chain/reads';
+import { isPublishedList, readPublishedReporters } from '../courier/orders/published';
 import { isChainSignature, orderHash, orderSigner, splitNonce } from '../courier/orders/order';
 import { quoteEnd } from '../courier/orders/standing';
 import { stopHash, stopSigner, STOP_TYPES } from '../courier/orders/stop';
@@ -477,6 +478,59 @@ test('the game rule: not a game is UNKNOWN_GAME; no written start is NO_WRITTEN_
   assert.equal(restored.reporters_published, true);
 });
 
+/**
+ * The two reporters that game 431 of the games set on Polygon holds at finalized block 98310642, hash
+ * 0x6f7aa936485328e8113a83d9bd63188ba5eac66dcc3541be8924f7a32e789fb6, read on chain: written here as read, and never
+ * derived from the list under test or from the rig's.
+ */
+const GAME_431_REPORTERS: Address[] = ['0x2Fa61B65Cd1CC04b2B910fB665FCc48237561c01', '0x4FAAE0DD3882F95D464BFf85441EA0946D3a6937'];
+
+test("the repository's published list accepts finalized game 431's two reporters", () => {
+  assert.equal(isPublishedList(GAME_431_REPORTERS, readPublishedReporters()), true, 'the repository list must admit game 431 at block 98310642');
+});
+
+test('a set whose games copy two reporters: both on the list, with a written start, pass the game gate, the status serves both, and the two in the other order pass too; a list missing one, with one more, with one swapped for another, or naming one twice, carries no game', async () => {
+  const two = await startStack('orders_reporters', { reporters: 2 });
+  try {
+    const r = two.rig;
+    assert.equal(r.addresses.reporters.length, 2);
+    // Checksummed, as the list is read and served.
+    const [first, second] = r.addresses.reporters.map((a) => getAddress(a)) as [Address, Address];
+    const maker = r.accounts.maker;
+    const T = await r.time();
+    // Every other prerequisite valid: the same order, at each courier, differs only in the list the courier holds.
+    const quote = (fields: Partial<Order> = {}) => orderOn(r, maker, { expiry: T + 600n, ...fields });
+    const status = await get(two.courier.url, '/v1/status');
+    assert.deepEqual((status.body.published as { reporters: string[] }).reporters, [first, second]);
+    const both = await postOrder(two.courier.url, r, maker, 'rest', quote({ oddsTick: 201 }));
+    assert.equal(both.status, 201, JSON.stringify(both.body));
+    // Each list at a courier of its own, beside the stack's, on the same database and chain.
+    const lists: Array<{ name: string; list: Address[]; carried: boolean }> = [
+      { name: 'the two in the other order', list: [second, first], carried: true },
+      { name: 'one missing', list: [first], carried: false },
+      { name: 'one more', list: [first, second, r.accounts.stranger.address], carried: false },
+      { name: 'one swapped for another', list: [first, r.accounts.stranger.address], carried: false },
+    ];
+    let tick = 202;
+    for (const { name, list, carried } of lists) {
+      const courier = await startCourier({ ...two.env, PUBLISHED_REPORTERS_FILE: publishedList(list) });
+      try {
+        const posted = await postOrder(courier.url, r, maker, 'rest', quote({ oddsTick: tick++ }));
+        if (carried) assert.equal(posted.status, 201, `${name}: ${JSON.stringify(posted.body)}`);
+        else assert.deepEqual({ status: posted.status, code: posted.body.code }, { status: 422, code: 'REPORTERS_NOT_THE_PUBLISHED_LIST' }, `${name}: ${JSON.stringify(posted.body)}`);
+      } finally {
+        await courier.stop();
+      }
+    }
+    // A list naming one twice is refused at the read, before any game is judged against it.
+    assert.throws(() => readPublishedReporters(publishedList([first, first])), /names .* twice/);
+    // A game's list with one named twice is not the list.
+    assert.equal(isPublishedList([first, first], [first, second]), false);
+  } finally {
+    await two.close();
+  }
+});
+
 test("the order's standing on chain: cancelled is CANCELLED; a nonce under the account's floor is CANCELLED and one at the floor is taken; expiry at T + 1 is EXPIRED and at T + 2 is taken, with no margin; a quote the chain shows filled is FILLED", async () => {
   const maker = rig.accounts.maker;
   const taker = rig.accounts.taker;
@@ -519,6 +573,38 @@ test("the order's standing on chain: cancelled is CANCELLED; a nonce under the a
   assert.equal(sent.filled, true, JSON.stringify(sent));
   const filled = await postOrder(url(), rig, maker, 'rest', quote);
   assert.equal(filled.body.code, 'FILLED', JSON.stringify(filled.body));
+});
+
+test("a bet's standing on chain at the door: cancelled is CANCELLED; a nonce under its account's floor is CANCELLED, and one at the floor is taken; expiry at T + 1 is EXPIRED and at T + 2 is taken", async (t) => {
+  // This case's bets wait their turn: a set-up bet of an account of its own holds the lane until the case ends
+  // (tests/support/lanehold.ts), and the stack's courier, started again there, holds the lane.
+  const lane = await holdTheLane(stack, pool);
+  t.after(() => lane.release());
+  const taker = rig.accounts.taker;
+  // A market of its own, at line 2175 of the total, so no earlier case's quote is touched and the bet taken finds none.
+  const market = { scorer: rig.addresses.total, lineTicks: 2_175 };
+  let T = await rig.time();
+  const cancelled: Order = { ...orderOn(rig, taker, { expiry: T + 25n, riskAmount: 10_000n, ...market }), positionType: 1 };
+  await cancelOnChain(rig, taker, cancelled);
+  const c = await postOrder(url(), rig, taker, 'take', cancelled);
+  assert.equal(c.body.code, 'CANCELLED', JSON.stringify(c.body));
+
+  T = await rig.time();
+  const under: Order = { ...orderOn(rig, taker, { expiry: T + 25n, riskAmount: 10_000n, ...market }), positionType: 1 };
+  await raiseFloor(rig, taker, taker.address, under, under.nonce + 1n);
+  const u = await postOrder(url(), rig, taker, 'take', under);
+  assert.equal(u.body.code, 'CANCELLED', JSON.stringify(u.body));
+  T = await rig.time();
+  const atFloor: Order = { ...orderOn(rig, taker, { expiry: T + 25n, riskAmount: 10_000n, ...market, nonce: under.nonce + 1n }), positionType: 1 };
+  const taken = await postOrder(url(), rig, taker, 'take', atFloor);
+  assert.equal(taken.status, 202, JSON.stringify(taken.body));
+
+  // The expiry, exact, for a bet as for a quote.
+  T = await rig.time();
+  const atOne = await postOrder(url(), rig, taker, 'take', { ...orderOn(rig, taker, { expiry: T + 1n, riskAmount: 10_000n, ...market }), positionType: 1 });
+  assert.equal(atOne.body.code, 'EXPIRED', JSON.stringify(atOne.body));
+  const atTwo = await postOrder(url(), rig, taker, 'take', { ...orderOn(rig, taker, { expiry: T + 2n, riskAmount: 10_000n, ...market }), positionType: 1 });
+  assert.equal(atTwo.status, 202, JSON.stringify(atTwo.body));
 });
 
 test('a bet: 202 queued, with no Cross; the cap before the lift refuses 10,100 with the sentence and takes 10,000; the expiry at most 30 seconds past the chain\'s time; two waiting bets an account; a quote is never capped; after the lift 10,100 is taken', async (t) => {

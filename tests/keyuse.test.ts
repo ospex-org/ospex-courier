@@ -121,6 +121,26 @@ for (const fault of [
   });
 }
 
+test('the signer refuses another selector on the running stack: nothing is signed', async () => {
+  const before = { s: allSigned().length, h: handOffs(), refused: Number(await incidents('SIGNATURE_REFUSED')) };
+  // A genuine sealed send, its call's selector changed inside the signing path: the arguments, the target, the value
+  // and every other input stay as the pre-check sealed them.
+  const selector = '0xa9059cbb' as Hex;
+  assert.notEqual(selector, CROSS_SELECTOR);
+  await stack.courier.hooks?.fault({ signer: { envelope: { data: selector } } });
+  try {
+    const bet = await quoteAndBet();
+    // Ends at the refusal, or at the first signature or hand-off counted: one where none may be fails at once, by name.
+    await until(async () => ({ refused: Number(await incidents('SIGNATURE_REFUSED')), s: allSigned().length, h: handOffs() }), (v) => v.refused > before.refused || v.s > before.s || v.h > before.h, 60_000, 'the refusal, or a signature or a hand-off');
+    assert.equal(allSigned().length, before.s, 'no signature counted');
+    assert.equal(handOffs(), before.h, 'no hand-off');
+    assert.notEqual(await state(bet), 'signed');
+    assert.ok(Number(await incidents('SIGNATURE_REFUSED')) > before.refused, "the courier's own fault, an incident line");
+  } finally {
+    await fresh_process();
+  }
+});
+
 test('a result from an earlier reservation, after the lane moved on, is refused; the control, the same path with no fault, signs once and fills', async () => {
   const control = await quoteAndBet();
   await until(() => state(control), (s) => s === 'confirmed', 60_000, 'the control');

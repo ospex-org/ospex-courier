@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, beforeEach, test } from 'node:test';
-import { encodeFunctionData, keccak256, type Abi, type Hex } from 'viem';
+import { encodeFunctionData, keccak256, parseEventLogs, type Abi, type Hex, type Log } from 'viem';
 import type { HDAccount } from 'viem/accounts';
 import pg from 'pg';
 import { get as getFrom, type HookControl } from './support/courier';
@@ -75,6 +75,13 @@ const crossFull = async (bet: string) =>
       [bet.toLowerCase()],
     )
   ).rows[0] ?? null;
+/** The final block as the courier's node serves it: through the proxy, by its tag. */
+async function finalAtProxy(): Promise<{ number: bigint; timestamp: bigint }> {
+  const res = await fetch(stack.proxy.url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_getBlockByNumber', params: ['finalized', false] }) });
+  const b = ((await res.json()) as { result: { number: Hex; timestamp: Hex } }).result;
+  return { number: BigInt(b.number), timestamp: BigInt(b.timestamp) };
+}
+
 const coin = () => stack.rig.abis.TestCoin as Abi;
 const balance = (who: string) => stack.rig.read<bigint>(stack.rig.addresses.coin, coin(), 'balanceOf', [who]);
 const pol = async (who: string) => BigInt((await stack.rig.rpc('eth_getBalance', [who, 'latest'])) as string);
@@ -137,10 +144,15 @@ test('the replacement, by the plan\'s own case: Cross 1 kept from the chain unti
   const kept = stack.proxy.withhold();
   try {
     await postQuote(await fresh());
-    const first = await postBet(await fresh());
+    const expiry = (await stack.rig.time()) + 30n;
+    const first = await postBet(await fresh(), { expiry });
     const c1 = await until(() => crossOf(first.hash), (c) => c?.state === 'sent', 30_000, 'Cross 1 sent');
-    const e1 = await final(first.hash, 90_000);
-    assert.equal(e1?.state, 'expired unmined');
+    // A final block at or past the bet's expiry, as the node serves it: from that block, Cross 1, in no block, is
+    // expired unmined. The wait for its record is bounded, and its state is then asserted by name.
+    const F = await until(finalAtProxy, (b) => b.timestamp >= expiry, 90_000, "a final block at or past the bet's expiry");
+    let e1 = await crossOf(first.hash);
+    for (const end = Date.now() + 30_000; !FINAL.includes(e1?.state as string) && Date.now() < end; e1 = await crossOf(first.hash)) await new Promise((r) => setTimeout(r, 250));
+    assert.equal(e1?.state, 'expired unmined', `Cross 1, in no block, at final block ${F.number} of time ${F.timestamp}, at or past the bet's expiry ${expiry}: ${JSON.stringify(e1)}`);
     await postQuote(await fresh());
     const second = await postBet(await fresh());
     const c2 = await until(() => crossOf(second.hash), (c) => c?.state === 'sent', 60_000, 'Cross 2 sent');
@@ -454,6 +466,34 @@ test("the maker's side: a quote stopped while no Cross lists it reads stopped wi
   const filledRisk = (h: string) => stack.rig.read<bigint>(stack.rig.addresses.matching, stack.rig.abis.OspexMatching as Abi, 's_filledRisk', [h]);
   assert.ok((await filledRisk(replacement.hash)) > 0n, 'the replacement filled');
   assert.equal(await filledRisk(old.hash), 0n, 'the stopped quote filled nothing');
+});
+
+test('fills follow the published order: two prices, a tie on price, the accounts swapped, and again after a restart', async () => {
+  const X = await fresh();
+  const Y = await fresh();
+  const A = await fresh();
+  /**
+   * One round, on a game of its own: two quotes at one price, posted in the order given, and a third at a worse
+   * price; then a bet that needs all three. The makers of its fills, in the order of the receipt's own events.
+   */
+  const round = async (first: HDAccount, second: HDAccount, restart: boolean): Promise<string[]> => {
+    const gameId = await stack.rig.createGame({ startWritten: true });
+    await postQuote(first, { gameId, oddsTick: 202, riskAmount: 3_000n });
+    await postQuote(second, { gameId, oddsTick: 202, riskAmount: 3_000n });
+    await postQuote(A, { gameId, oddsTick: 204, riskAmount: 9_600n });
+    if (restart) await stack.restartCourier({ hooked: true });
+    const bet = await postBet(await fresh(), { gameId, minFill: 0n });
+    assert.equal(bet.status, 202, JSON.stringify(bet.body));
+    const row = await final(bet.hash);
+    assert.equal(row?.state, 'confirmed', JSON.stringify(row));
+    const receipt = (await stack.rig.rpc('eth_getTransactionReceipt', [row?.tx_hash])) as { logs: Log[] };
+    const fills = parseEventLogs({ abi: stack.rig.abis.OspexMatching as Abi, eventName: 'OrderMatched', logs: receipt.logs });
+    return fills.map((f) => (f.args as unknown as { maker: string }).maker.toLowerCase());
+  };
+  const [x, y, a] = [X, Y, A].map((w) => w.address.toLowerCase());
+  assert.deepEqual(await round(X, Y, false), [x, y, a], 'the better price first, and on a tie the earlier record');
+  assert.deepEqual(await round(Y, X, false), [y, x, a], 'the accounts swapped: the earlier record still first');
+  assert.deepEqual(await round(X, Y, true), [x, y, a], 'the same after a restart');
 });
 
 test("the reserved NODE_REFUSED, produced by nothing in this file's runs: no row and no line holds it, after the named errors here, refused before forwarding and answered after the chain took the request", async () => {
