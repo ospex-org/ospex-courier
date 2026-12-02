@@ -199,6 +199,8 @@ outcome the bet's total filled at that final block is read and recorded with it.
 one trace of the transaction, and an account is named only where that trace shows its own act; the courier never
 runs the transaction again to guess.
 
+The courier reads at most 8,388,608 bytes of any one answer from its node, counted after decompression. A longer answer is refused as `oversized`. If a required read is blocked by the cap, reconciliation stays unresolved and the failure is reported. A hand-off's answer over the cap leaves the Cross unknown; it is never handed off again. It is reconciled from the chain when the required evidence can be read. An already handed-off transaction may still fill and spend gas while the courier waits.
+
 `GET /v1/orders/{hash}` for a bet:
 
 ```
@@ -659,6 +661,7 @@ All public, and each bounded: no read returns a list without a limit.
   that slot is taken; a call whose answer depends on the block's time, at two hashes of two times; the finalized
   tag; and the latest block's base fee and the tip the node suggests, which a Cross's fees are set from. While the
   node fails one the check needs, the door takes no order.
+  `node.answers`: `capBytes`, the most bytes the courier reads of one answer from its node; `largestBytes` and `largestMethod`, the largest answer it has read since this process started, counted after decompression, and its method (`0` and `null` before the first); `oversized`, the count of answers refused as over the cap since the start.
 - `GET /v1/runs?after=&limit=`: the runs of the process, 100 to a page.
 - `GET /v1/book?gameId=[&after=scorer:lineTicks&limit=]`: the markets of a game that hold a live quote, 100 to a
   page, each side's count, at one block named by number, hash and time, with the final block beside it.

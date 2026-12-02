@@ -315,6 +315,37 @@ test("the hand-off's transport and the binding of its answer: a refused connecti
   assert.equal(gone.arrived(), 0, 'nothing arrived');
 });
 
+test("the hand-off's answer is read up to the cap: one of exactly the cap is judged as any other; one byte more is not known and marked oversized, from one request, read no further", async () => {
+  // Any bytes do: the answer is read against their own hash. A small cap, so the case is quick; the courier's own is the file cap.test.ts's.
+  const raw = `0x${'ab'.repeat(64)}` as Hex;
+  const own = keccak256(raw).toLowerCase();
+  const cap = 4_096;
+  /** This request's own answer, its result this transaction's hash, and spaces after it to exactly `bytes` bytes: valid JSON at any size. */
+  const padded = (id: unknown, bytes: number) => {
+    const body = JSON.stringify({ jsonrpc: '2.0', id, result: own });
+    return body + ' '.repeat(bytes - Buffer.byteLength(body));
+  };
+  for (const [bytes, expected] of [
+    [cap, { kind: 'taken' }],
+    [cap + 1, { kind: 'unknown', oversized: true }],
+  ] as const) {
+    const reads: number[] = [];
+    const refused: string[] = [];
+    const node = await stubNode((r, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(padded(r.id, bytes));
+    });
+    try {
+      const answer = await handOff(createJsonRpc(node.url, 1_000, { answerCapBytes: cap, onRead: (s) => reads.push(s.bytes), onOversized: (m) => refused.push(m) }), raw);
+      assert.deepEqual({ answer, arrived: node.arrived() }, { answer: expected, arrived: 1 }, `${bytes} bytes`);
+      // The mark's two callbacks: a completed read reported by its size, or the refusal by its method, never both.
+      assert.deepEqual({ reads, refused }, bytes === cap ? { reads: [cap], refused: [] } : { reads: [], refused: ['eth_sendRawTransaction'] }, `${bytes} bytes`);
+    } finally {
+      await node.close();
+    }
+  }
+});
+
 test("a mined Cross's receipt, its block in full and its trace; the tip the node suggests; and the key's count and a block's hash read at a final block named by its hash", async () => {
   const rpc = createJsonRpc(proxy.url);
   const reverted = await revertedCross();

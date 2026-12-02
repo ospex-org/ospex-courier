@@ -1,7 +1,7 @@
 import { createServer, type Server } from 'node:http';
 import type { Address } from 'viem';
 import { checkNode, type NodeCheck } from './chain/node';
-import { chainId, createJsonRpc, describeNodeFailure, type JsonRpc } from './chain/rpc';
+import { ANSWER_CAP_BYTES, answerMark, chainId, createJsonRpc, describeNodeFailure, type JsonRpc } from './chain/rpc';
 import { readSet, SetRefused, type BettingSet } from './chain/set';
 import { createChainReader, type ChainReader } from './chain/snapshot';
 import { createLane } from './check/lane';
@@ -125,7 +125,9 @@ export async function startService(env: Record<string, string | undefined>, opti
   }
 
   // The chain, and the set read from the signpost.
-  const rpc = createJsonRpc(config.rpcUrl);
+  // One mark on the node's answers for this process, fed by its one client: the check, the reads, the lane and the hand-off.
+  const mark = answerMark(ANSWER_CAP_BYTES, log);
+  const rpc = createJsonRpc(config.rpcUrl, undefined, { onRead: mark.onRead, onOversized: mark.onOversized });
   let set: BettingSet;
   let id: bigint;
   try {
@@ -205,7 +207,7 @@ export async function startService(env: Record<string, string | undefined>, opti
   const limiter = createAddressLimiter(BOUNDS.requestsPerAddressPerMinute);
   // The stop route's own count: a second limiter, so a stop is held up by no other request from its address, and holds none up.
   const stopLimiter = createAddressLimiter(BOUNDS.stopsPerAddressPerMinute);
-  const handler = createRequestHandler({ store, chain, set, node, lane, run, counters, limiter, stopLimiter, settings: { lowPol: config.lowPol }, published, notYetBuilt: NOT_YET_BUILT, log });
+  const handler = createRequestHandler({ store, chain, set, node, answers: mark.read, lane, run, counters, limiter, stopLimiter, settings: { lowPol: config.lowPol }, published, notYetBuilt: NOT_YET_BUILT, log });
   // The server's own timeout on a request arriving: a stated number (http/limits.ts), not Node's five minutes; and
   // how often it looks, so the close comes within a second of the number and not within Node's thirty.
   const server: Server = createServer({ requestTimeout: TIMEOUTS.requestMs, connectionsCheckingInterval: TIMEOUTS.checkEveryMs }, handler);

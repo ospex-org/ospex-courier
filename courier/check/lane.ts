@@ -747,8 +747,10 @@ export function createLane(deps: LaneDeps): Lane {
         if (cross === null || cross.state !== 'handing off') {
           recorded = 'lost';
         } else {
-          // Taken, or not known: a named error keeps only its fixed words, and neither ends the Cross.
-          const kept: HandOff = answer.kind === 'taken' ? { kind: 'taken' } : answer.words === undefined ? { kind: 'unknown' } : { kind: 'unknown', words: answer.words };
+          // Taken, or not known: a named error keeps only its fixed words, an answer over the cap keeps that it was, and
+          // neither ends the Cross. Nothing here hands it off again.
+          const kept: HandOff =
+            answer.kind === 'taken' ? { kind: 'taken' } : answer.oversized === true ? { kind: 'unknown', oversized: true } : answer.words === undefined ? { kind: 'unknown' } : { kind: 'unknown', words: answer.words };
           await writeAnswer(client, bet, kept);
           const facts = { txHash: signed.hash, nonce: signed.fields.nonce.toString(), handOffs: 1, answer: kept };
           if (kept.kind === 'taken') await line(client, res.bet, 'cross sent', 'TAKEN', facts);
