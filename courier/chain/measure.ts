@@ -141,7 +141,8 @@ export const SCHEDULE = {
 /**
  * The rig's figures, beside the live ones and never in their place: the largest read B and read C the pre-check's
  * test builds at the bounds, and the largest answer to a Cross's call or estimate on the rig (tests/measure.test.ts).
- * The rig's Cross figure must be below M; if it is not, the sizing is not complete.
+ * The rig's Cross figure must be below M, and so must its read C figure where no market exists on the set, so that
+ * read C's live answer is partial; if one is not, the sizing is not complete.
  */
 export const RIG_SIZES = { readB: 340_327, readC: 271_847, cross: 367 } as const;
 
@@ -370,6 +371,8 @@ export interface MeasureOptions {
   ladder?: ReadonlyArray<readonly [string, bigint]>;
   /** The tests' own rig Cross figure, to show the guard refuse one not below M; the command passes none, and uses RIG_SIZES's. */
   rigCross?: number;
+  /** The tests' own rig read C figure, to show the guard refuse one not below M; the command passes none, and uses RIG_SIZES's. */
+  rigReadC?: number;
 }
 
 /** A block as the node answered it, beside its header: its size where the node gives one, and its transactions. */
@@ -454,6 +457,8 @@ export async function measureNode(settings: MeasureSettings, options: MeasureOpt
   const missing: string[] = [];
   const qualification: string[] = [];
   const scope: string[] = [];
+  /** Whether read C's market read answered: null before row 11, false where no market exists on the set. */
+  let readCLive: boolean | null = null;
 
   // Where each answer is from: the block a request names, by number or by a hash already read, or the head.
   const numberOfHash = new Map<string, string>();
@@ -958,6 +963,8 @@ export async function measureNode(settings: MeasureSettings, options: MeasureOpt
           }),
       };
       await as('read C', at, () => readPositions(tolerant, set, latest, 1n, accounts));
+      readCLive = drawn;
+      if (!drawn) record.measurement.excluded.push("read C's live answer (no market exists on the set yet)");
       scope.push(`read B and read C at their bounds, with fixture accounts at the latest hash${drawn ? '' : '; no market is drawn, so the market\'s own read in read C answered refused'}`);
       scope.push(`the rig's figures beside them, never in their place: read B ${RIG_SIZES.readB} bytes, read C ${RIG_SIZES.readC} bytes`);
     } catch (err) {
@@ -1025,8 +1032,8 @@ export async function measureNode(settings: MeasureSettings, options: MeasureOpt
       missing.push(`the Cross: ${failed(err)}`);
     }
     if (!record.cross.some((c) => c.reached === 'executable' && c.fixture === 'replay')) {
-      record.measurement.excluded.push('executable Cross response (ruling S1)');
-      qualification.push('executable Cross path not qualified (ruling S1)');
+      record.measurement.excluded.push('executable Cross response (no signed Cross exists yet)');
+      qualification.push('executable Cross path not qualified (no signed Cross exists yet)');
     }
   }
 
@@ -1043,6 +1050,9 @@ export async function measureNode(settings: MeasureSettings, options: MeasureOpt
     }
     const rigCross = options.rigCross ?? RIG_SIZES.cross;
     byKind.cross = { bytes: rigCross, at: null, source: 'rig' };
+    // Read C where no market exists on the set: its live answer is partial, and the rig's figure stands for it.
+    const rigReadC = options.rigReadC ?? RIG_SIZES.readC;
+    if (readCLive === false) byKind['read C'] = { bytes: rigReadC, at: null, source: 'rig' };
     record.largest.byKind = byKind;
     record.largest.byMethod = byMethod;
     record.cap.over = observations.filter((o) => o.bytes > ANSWER_CAP_BYTES).map((o) => ({ kind: o.kind, method: o.method, at: o.at, bytes: o.bytes }));
@@ -1052,8 +1062,12 @@ export async function measureNode(settings: MeasureSettings, options: MeasureOpt
     if (complete) {
       const top = observations.reduce((a, b) => (b.bytes > a.bytes ? b : a));
       M = { bytes: top.bytes, kind: top.kind, at: top.at };
-      if (rigCross >= M.bytes) {
-        missing.push("the rig's Cross maxima are not below M");
+      const notBelow = [
+        ...(readCLive === false && rigReadC >= M.bytes ? ["the rig's read C maxima are not below M"] : []),
+        ...(rigCross >= M.bytes ? ["the rig's Cross maxima are not below M"] : []),
+      ];
+      if (notBelow.length > 0) {
+        missing.push(...notBelow);
         complete = false;
         M = null;
       }

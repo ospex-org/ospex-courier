@@ -17,7 +17,7 @@ export interface MeasureIo {
   /** The commit this build is. */
   commit: () => string;
   /** The tests' own: a sleep of nothing, a shallower ladder and a rig Cross figure. The command passes none of them. */
-  measure?: Pick<MeasureOptions, 'sleep' | 'ladder' | 'rigCross'>;
+  measure?: Pick<MeasureOptions, 'sleep' | 'ladder' | 'rigCross' | 'rigReadC'>;
 }
 
 export async function main(env: Record<string, string | undefined>, io: MeasureIo): Promise<0 | 1 | 2> {

@@ -88,8 +88,8 @@ function withheld(text: string): string {
 /**
  * The most bytes of one answer the courier reads from its node, counted after decompression, on every path: an
  * ordinary read and the hand-off's answer. One byte more is refused as `oversized` before any of it is parsed.
- * Provisional: it is set from the node's measurement, by the formula max(4 MiB, 2 × the largest answer measured,
- * rounded up to a whole MiB).
+ * It is set from the node's measurement, by the formula max(4 MiB, 2 × the largest answer measured, rounded up to a
+ * whole MiB).
  */
 export const ANSWER_CAP_BYTES = 4_194_304;
 

@@ -262,8 +262,11 @@ test('a stop of a listed quote committed while the courier runs, then a kill aft
 });
 
 for (const wrong of [
-  { name: 'transaction hash', set: `tx_hash = '0x${'ab'.repeat(32)}'`, held: 'signed' },
-  { name: 'state', set: `state = 'intent'`, held: 'intent' },
+  { name: 'transaction hash', set: `tx_hash = '0x${'ab'.repeat(32)}'`, held: 'signed', stopBet: false },
+  { name: 'state', set: `state = 'intent'`, held: 'intent', stopBet: false },
+  // The bet stopped as well: the gate's own read of the row fences it before the stop is looked at, so the
+  // fenced process writes nothing to the row, not even the stop's close.
+  { name: 'state, with the bet stopped,', set: `state = 'intent'`, held: 'intent', stopBet: true },
 ]) {
   test(`a held sender whose signed row carries a wrong ${wrong.name} is fenced: no hand-off`, async () => {
     const before = { s: signed(), h: handOffs() };
@@ -273,8 +276,9 @@ for (const wrong of [
     const written = await crossRow(c.betHash);
     assert.equal(written?.state, 'signed', JSON.stringify(written));
     // The row alone is changed: the lane and its reservation are still this process's, the seal is valid, and nothing
-    // is stopped.
+    // is stopped, except where the case stops the bet.
     await pool.query(`UPDATE crosses SET ${wrong.set} WHERE bet_hash = $1`, [c.betHash.toLowerCase()]);
+    if (wrong.stopBet) assert.deepEqual(outcomes(await postStop(url(), stack.rig, c.B, stopMessage(c.B.address, [c.betHash as `0x${string}`]))), ['stopped']);
     const from = stack.courier.lines.length;
     await hooks().go(held);
     await until(async () => stack.courier.lines.slice(from).some((l) => l.includes('this process no longer holds its lane or its reservation')), (v) => v, 30_000, 'the gate fenced');

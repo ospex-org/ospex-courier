@@ -246,7 +246,7 @@ function syntheticRecord(): MeasureRecord {
     sender: { address: '0x000000000000000000000000000000000000dEaD', role: 'stand-in', countAtLatest: '0' },
     requests: { total, bound: 2200, stoppedAtBound: false, byMethod },
     envelopes: Object.fromEntries(Object.entries(byMethod).map(([m, n]) => [m, { result: m === 'eth_call' || m === 'eth_estimateGas' ? n - 4 : n, error: m === 'eth_call' || m === 'eth_estimateGas' ? 4 : 0, both: 0, neither: 0 }])),
-    measurement: { complete: true, scope: ['every row'], excluded: ['executable Cross response (ruling S1)'], missing: [], censored: [] },
+    measurement: { complete: true, scope: ['every row'], excluded: ['executable Cross response (no signed Cross exists yet)'], missing: [], censored: [] },
     largest: {
       byKind: {
         'full block': { bytes: 2_914_203, at: '79399800', source: 'live' },
@@ -298,7 +298,7 @@ test('a complete synthetic record: its totals reconcile, its head is at or above
 });
 
 test('the expected record of a run with the stand-in and no database: sizing complete, readiness unresolved, exit 1', () => {
-  const r = { ...syntheticRecord(), readiness: 'unresolved' as const, unresolved: ['saved state not examined (no database)', 'executable Cross path not qualified (ruling S1)'] };
+  const r = { ...syntheticRecord(), readiness: 'unresolved' as const, unresolved: ['saved state not examined (no database)', 'executable Cross path not qualified (no signed Cross exists yet)'] };
   const lines = printedLines(r, PATH);
   assert.equal(lines[1], 'measure:node: the largest answer: 2914203 bytes, full block at block 79399800');
   assert.equal(lines[5], 'measure:node: readiness unresolved: saved state not examined (no database); the record lists every item');
@@ -414,7 +414,7 @@ const env = (over: Record<string, string>): Record<string, string> => ({
  * One run of the command, in process, at the rig: its exit, its lines, its record as written and the record's text,
  * and whatever else the process wrote to its stdout and stderr while it ran.
  */
-async function measured(over: Record<string, string>, rigCross?: number): Promise<{ code: 0 | 1 | 2; out: string[]; record: MeasureRecord; text: string; arrived: number; streams: string }> {
+async function measured(over: Record<string, string>, rigCross?: number, rigReadC?: number): Promise<{ code: 0 | 1 | 2; out: string[]; record: MeasureRecord; text: string; arrived: number; streams: string }> {
   const before_ = proxy.count();
   const out: string[] = [];
   const seen = new Set(await readdir(runs));
@@ -429,7 +429,7 @@ async function measured(over: Record<string, string>, rigCross?: number): Promis
   process.stderr.write = tee(process.stderr, writes[1]);
   let code: 0 | 1 | 2;
   try {
-    code = await main(env(over), { out: (l) => out.push(l), runs, commit: () => 'the commit under test', measure: { sleep: async () => undefined, ladder: LADDER, ...(rigCross === undefined ? {} : { rigCross }) } });
+    code = await main(env(over), { out: (l) => out.push(l), runs, commit: () => 'the commit under test', measure: { sleep: async () => undefined, ladder: LADDER, ...(rigCross === undefined ? {} : { rigCross }), ...(rigReadC === undefined ? {} : { rigReadC }) } });
   } finally {
     [process.stdout.write, process.stderr.write] = writes;
   }
@@ -442,7 +442,7 @@ async function measured(over: Record<string, string>, rigCross?: number): Promis
 
 const TOP_KEYS = ['build', 'cap', 'chainId', 'command', 'cross', 'endedAt', 'envelopes', 'finality', 'heights', 'interval', 'largest', 'measurement', 'nonce', 'probe', 'readiness', 'requests', 'savedHeights', 'sender', 'set', 'startedAt', 'trace', 'unresolved'];
 
-test("the stand-in at the rig, with no database and no replay: sizing complete, the executable Cross excluded by ruling S1, saved state not examined, exit 1; the node's address in no line and not in the record", async () => {
+test("the stand-in at the rig, with no database and no replay: sizing complete, the executable Cross and read C's live answer excluded as no signed Cross and no market exist yet, saved state not examined, exit 1; the node's address in no line and not in the record", async () => {
   const { code, out, record, text, arrived, streams } = await measured({});
   assert.equal(code, 1);
   assert.deepEqual(Object.keys(record).sort(), TOP_KEYS, "the record's top-level keys");
@@ -455,16 +455,19 @@ test("the stand-in at the rig, with no database and no replay: sizing complete, 
   assert.ok(record.requests.total <= MEASURE_BOUND && !record.requests.stoppedAtBound);
   assert.deepEqual([record.chainId, record.set?.relay, record.sender], ['31337', getAddress(rig.addresses.relay), { address: '0x000000000000000000000000000000000000dEaD', role: 'stand-in', countAtLatest: '0' }]);
   assert.deepEqual(record.nonce, { standIn: 'no used nonce', searched: [] });
-  // Sizing complete, under ruling S1: M is the largest live answer, the cap its formula's, the rig's Cross below it.
+  // Sizing complete with no signed Cross and no market on the set: M is the largest live answer, the cap its
+  // formula's, and the rig's Cross and read C below it, each standing for the live answer it lacks.
   assert.deepEqual(record.measurement.missing, []);
   assert.equal(record.measurement.complete, true);
-  assert.deepEqual(record.measurement.excluded, ['executable Cross response (ruling S1)']);
+  assert.deepEqual(record.measurement.excluded, ["read C's live answer (no market exists on the set yet)", 'executable Cross response (no signed Cross exists yet)']);
   const M = record.largest.M;
   assert.ok(M !== null && M.kind === 'read B' && M.bytes > 300_000, JSON.stringify(M));
   assert.equal(record.cap.bytes, capFrom(M.bytes));
   assert.ok(RIG_SIZES.cross < M.bytes);
   assert.deepEqual(record.largest.byKind.cross, { bytes: RIG_SIZES.cross, at: null, source: 'rig' });
-  assert.deepEqual(record.unresolved, ['saved state not examined (no database)', 'executable Cross path not qualified (ruling S1)']);
+  assert.ok(RIG_SIZES.readC < M.bytes);
+  assert.deepEqual(record.largest.byKind['read C'], { bytes: RIG_SIZES.readC, at: null, source: 'rig' });
+  assert.deepEqual(record.unresolved, ['saved state not examined (no database)', 'executable Cross path not qualified (no signed Cross exists yet)']);
   assert.equal(record.readiness, 'unresolved');
   // Every height read four ways; the samples whole.
   assert.deepEqual(record.heights.map((h) => [h.label, h.byNumber, h.byHash, h.stateAtHash]), [['latest', 'ok', 'ok', 'ok'], ['finalized', 'ok', 'ok', 'ok'], ...LADDER.map(([l]) => [l, 'ok', 'ok', 'ok']), ['deploy block', 'ok', 'ok', 'ok']]);
@@ -507,7 +510,7 @@ test("the rig's Cross maxima: the largest answer to a Cross's call or estimate, 
   assert.equal(Math.max(...Object.values(sizes)), RIG_SIZES.cross, JSON.stringify(sizes));
 });
 
-test("ruling S1's guard: a rig Cross figure not below M leaves the sizing incomplete, with M and the cap null, and says so", async () => {
+test("the rig Cross guard: a rig Cross figure not below M leaves the sizing incomplete, with M and the cap null, and says so", async () => {
   const { code, record, out } = await measured({}, 1_000_000);
   assert.equal(code, 1);
   assert.deepEqual(record.largest.byKind.cross, { bytes: 1_000_000, at: null, source: 'rig' });
@@ -520,6 +523,17 @@ test("ruling S1's guard: a rig Cross figure not below M leaves the sizing incomp
   // Its pair: the pinned figure, below M, leaves the same run complete.
   const pinned = await measured({});
   assert.deepEqual([pinned.record.measurement.complete, pinned.record.cap.bytes !== null], [true, true]);
+});
+
+test("the rig read C guard: where no market exists on the set, a rig read C figure not below M leaves the sizing incomplete, with M and the cap null, and says so", async () => {
+  const { code, record, out } = await measured({}, undefined, 1_000_000);
+  assert.equal(code, 1);
+  assert.deepEqual(record.largest.byKind['read C'], { bytes: 1_000_000, at: null, source: 'rig' });
+  assert.ok(record.measurement.excluded.includes("read C's live answer (no market exists on the set yet)"), JSON.stringify(record.measurement.excluded));
+  assert.deepEqual([record.measurement.complete, record.largest.M, record.cap.bytes], [false, null, null]);
+  assert.equal(record.unresolved[0], "the rig's read C maxima are not below M");
+  assert.equal(out[1], 'measure:node: the largest answer is not established; required measurements are missing or censored; see the record');
+  // Its pair, the pinned figure below M, is the stand-in's case above: the same run, complete.
 });
 
 test('a sender with used nonces, and a Cross from a replay payload: each nonce found at one final block from the deploy block, and the Cross executes at its anchor', async () => {
@@ -535,7 +549,8 @@ test('a sender with used nonces, and a Cross from a replay payload: each nonce f
   }
   const replayed = record.cross.find((c) => c.fixture === 'replay');
   assert.deepEqual([replayed?.at, replayed?.reached, replayed?.override, replayed?.call, replayed?.estimate], ['replay anchor', 'executable', 'none', 'answered', 'answered']);
-  assert.deepEqual(record.measurement.excluded, []);
+  // The executable Cross is measured, so only read C, whose fixture market is not drawn at the latest block, is excluded.
+  assert.deepEqual(record.measurement.excluded, ["read C's live answer (no market exists on the set yet)"]);
   assert.equal(record.measurement.complete, true);
   assert.deepEqual(record.unresolved, ['saved state not examined (no database)']);
 });

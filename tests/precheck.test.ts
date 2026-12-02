@@ -1521,6 +1521,14 @@ test("the same bet with its own quote still present and a second funded, registe
   );
   // No self-leg anywhere in the bet's lines.
   assert.ok(!JSON.stringify(await linesOf(bet.hash)).includes('SelfLeg'), 'no self-leg in the bet\'s lines');
+  // The model behind the candidate query, handed a leg directly: one whose resting account is the taking account is
+  // refused as the courier's own fault, and the same leg from the other account is computed.
+  const { PullModel, SelfLeg } = await import('../courier/check/pull');
+  const read = { records: { riskA: 0n, profitA: 0n, riskB: 0n, profitB: 0n }, held: 0n, balance: 10n ** 12n, allowance: 10n ** 12n };
+  const model = new PullModel(new Map([[B.address.toLowerCase(), read], [M.address.toLowerCase(), read]]), B.address, 1);
+  const leg = { makerSide: 0 as const, makerRisk: 10_000n, takerRisk: 10_000n };
+  assert.throws(() => model.try({ ...leg, maker: B.address }), SelfLeg, 'a leg of the taking account is refused');
+  assert.deepEqual(model.try({ ...leg, maker: M.address }), { pull: 10_000n, canPay: true }, "the other account's leg is computed");
 });
 
 test("NOT_ENOUGH_DEPTH, and the minimum's two edges: a bet of 10,000 with a minimum of 9,900 against 5,000 of depth is refused with what fills and what it asks; the same bet with 9,900 filled on chain fills its last 100, ready; a quote of 10,000 with a minimum of 9,900 and 100 left is listed for its last 100", async () => {
