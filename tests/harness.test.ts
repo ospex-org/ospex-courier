@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createDecipheriv, scryptSync } from 'node:crypto';
 import { after, before, test } from 'node:test';
+import { setTimeout as pause } from 'node:timers/promises';
 import pg from 'pg';
 import { bytesToHex, concat, decodeErrorResult, encodeFunctionData, keccak256, type Abi, type Hex } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
@@ -74,6 +75,33 @@ async function minedReceipt<T>(on: Rig, hash: unknown): Promise<T> {
   throw new Error('no receipt within ten seconds');
 }
 
+/**
+ * Returns once the chain has made the block after its head as read at the start of the wait, or at the wait's
+ * deadline, ten seconds after it began. The chain is read directly. One deadline covers the first read, every read
+ * after it and every pause: at it, the read in flight is abandoned and the pause cut short, and the wait returns
+ * without throwing, so that the case goes on to its own steps and assertions. An error answer, or a read that fails
+ * before the deadline, throws.
+ */
+async function nextBlockWithin(on: Rig): Promise<void> {
+  const stop = new AbortController();
+  const deadline = setTimeout(() => stop.abort(), 10_000);
+  const read = async (method: string, params: unknown[]): Promise<unknown> => {
+    const res = await fetch(on.url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }), signal: stop.signal });
+    const body = (await res.json()) as { result?: unknown; error?: { message?: unknown } };
+    if (body.error) throw new Error(`${method}: ${String(body.error.message)}`);
+    return body.result;
+  };
+  try {
+    const next = `0x${(BigInt((await read('eth_blockNumber', [])) as string) + 1n).toString(16)}`;
+    while ((await read('eth_getBlockByNumber', [next, false])) === null) await pause(50, undefined, { signal: stop.signal });
+  } catch (err) {
+    if (!stop.signal.aborted) throw err;
+  } finally {
+    clearTimeout(deadline);
+    stop.abort();
+  }
+}
+
 test('the local chain traces a mined transaction with the call tracer: one the contract refused, to its named refusal; one given too little gas, to running out of gas', async () => {
   const data = await refusedCross(rig);
   // Mined with a fixed limit, so nothing estimates it first: the chain takes it, and it reverts.
@@ -97,6 +125,12 @@ test('on its clock the chain mines a block every two seconds with its pool open:
   try {
     const coin = clocked.abis.TestCoin as Abi;
     const transfer = (to: `0x${string}`) => encodeFunctionData({ abi: coin, functionName: 'transfer', args: [to, 1n] });
+    // The sends start once the chain's own clock has made the block after its head, so that its next block is, as a
+    // rule, most of an interval off while they are made and the first one's receipt is read. Finding that block does not
+    // show it was just made: a late answer can find it near the next one, so this narrows the race and does not remove
+    // it. At the wait's deadline the case goes on, and a chain that mines a transaction at once fails the assertion
+    // after the sends, by its name.
+    await nextBlockWithin(clocked);
     // Two transactions of two accounts, the lower tip first.
     const low = await clocked.rpc('eth_sendRawTransaction', [await rawFrom(clocked, 2, clocked.addresses.coin, transfer(clocked.accounts.stranger.address), { gas: 100_000n, tip: 1_000_000_000n })]);
     const high = await clocked.rpc('eth_sendRawTransaction', [await rawFrom(clocked, 3, clocked.addresses.coin, transfer(clocked.accounts.stranger.address), { gas: 100_000n, tip: 5_000_000_000n })]);
