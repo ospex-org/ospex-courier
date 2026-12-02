@@ -9,7 +9,9 @@ import { firstFailedRequired, type NodeCheck } from './node';
 // is what every reader sees from then on; parts of two attempts are never
 // combined. The gate holds no store, lane, key or way to send: it opens this
 // gate and no other hold, and an attempt that ends after the gate is stopped
-// is dropped.
+// is dropped. As it opens it calls the one wake it was given, the lane's, so
+// that the bets left waiting go on under the lane's own checks; the wake takes
+// no lane and starts no run.
 
 export const RECHECK = { firstMs: 15_000, capMs: 600_000 } as const;
 
@@ -45,7 +47,7 @@ function failedLine(check: NodeCheck | null, thrown: unknown, nextAt: Date, dela
 
 export function createNodeGate(
   start: NodeCheck,
-  deps: { check: () => Promise<NodeCheck>; now: () => Date; log: (line: string) => void; schedule?: { firstMs: number; capMs: number } },
+  deps: { check: () => Promise<NodeCheck>; now: () => Date; log: (line: string) => void; onPass?: () => void; schedule?: { firstMs: number; capMs: number } },
 ): NodeGate {
   const schedule = deps.schedule ?? RECHECK;
   let verdict = start;
@@ -91,6 +93,7 @@ export function createNodeGate(
       state = 'passed';
       openedAt = deps.now();
       deps.log(`courier: the node's check passed whole on recheck ${rechecks}, at block ${result.latest?.number ?? 'unknown'}; the node's gate is open`);
+      deps.onPass?.();
       return;
     }
     schedule_(result, thrown);

@@ -18,8 +18,8 @@ import { startStack, type Stack } from './support/stack';
 // given a check the case writes, with no stack. Then the courier's, on a stack
 // whose courier is started again for each case through the tests' start file,
 // on a short schedule, with the proxy failing the start check: the door, the
-// status, the bet after a pass, and the holds a pass does not lift. The
-// restore's hold is last: its line cannot be taken back.
+// status, the bet after a pass, a bet left waiting by the take, and the holds a
+// pass does not lift. The restore's hold is last: its line cannot be taken back.
 
 /** The timers' own functions, kept before any case wraps them: a case's waits are never counted as the gate's. */
 const realSetTimeout = globalThis.setTimeout;
@@ -241,6 +241,52 @@ test('a recheck that ends after the close is dropped: the gate stays shut and st
   }
 });
 
+test("the gate's pass wakes the lane once, the gate already open; a start that passed, a failed recheck and a pass that ends after the close wake nothing", async () => {
+  // A failed recheck, then a pass: one wake, at the pass.
+  let calls = 0;
+  const seen: boolean[] = [];
+  const gate = createNodeGate(aCheck(false), {
+    check: async () => ((calls += 1), aCheck(calls >= 2, 140)),
+    now: () => new Date(),
+    log: () => undefined,
+    onPass: () => seen.push(gate.verdict().usable),
+    schedule: SHORT,
+  });
+  try {
+    await until(async () => gate.recheck().state, (st) => st === 'passed', 2_000, 'the pass');
+    await pause(100);
+    assert.deepEqual([calls, seen], [2, [true]], 'one wake, at the pass, with the gate open');
+  } finally {
+    gate.stop();
+  }
+  // A start that passed: no recheck, and no wake.
+  let opened = 0;
+  const open = createNodeGate(aCheck(true), { check: async () => aCheck(true), now: () => new Date(), log: () => undefined, onPass: () => (opened += 1), schedule: SHORT });
+  await pause(100);
+  open.stop();
+  assert.equal(opened, 0, 'a start that passed wakes nothing');
+  // A pass held until after the close: dropped, and no wake.
+  let release: ((c: NodeCheck) => void) | null = null;
+  let held = 0;
+  let woken = 0;
+  const late = createNodeGate(aCheck(false), {
+    check: () => ((held += 1), new Promise<NodeCheck>((resolve) => (release = resolve))),
+    now: () => new Date(),
+    log: () => undefined,
+    onPass: () => (woken += 1),
+    schedule: SHORT,
+  });
+  try {
+    await until(async () => held, (n) => n >= 1, 2_000, 'the recheck in flight');
+    late.stop();
+    (release as ((c: NodeCheck) => void) | null)?.(aCheck(true, 141));
+    await pause(100);
+    assert.deepEqual([woken, late.verdict().usable], [0, false], 'a pass after the close wakes nothing');
+  } finally {
+    late.stop();
+  }
+});
+
 test('a start check that passed leaves the gate open: no line, no timer, and no check again', async () => {
   const timers = watchTimers();
   let calls = 0;
@@ -297,18 +343,19 @@ test("the gate's two lines and its status: a failed check names its first failed
   }
 });
 
-test("the node's gate is given a check, a clock and a log, and nothing else: no store, lane, key, or way to send", () => {
+test("the node's gate is given a check, a clock, a log and the lane's wake, and nothing else: no store, lane, key, or way to send", () => {
   const module = readFileSync(new URL('../courier/chain/recheck.ts', import.meta.url), 'utf8');
   const imports = [...module.matchAll(/^import .* from '([^']+)';$/gm)].map((m) => m[1]);
   assert.deepEqual(imports, ['./node']);
-  assert.match(module, /deps: \{ check: \(\) => Promise<NodeCheck>; now: \(\) => Date; log: \(line: string\) => void; schedule\?: \{ firstMs: number; capMs: number \} \}/);
-  // The start makes it once, and its check closes over the node check alone.
+  assert.match(module, /deps: \{ check: \(\) => Promise<NodeCheck>; now: \(\) => Date; log: \(line: string\) => void; onPass\?: \(\) => void; schedule\?: \{ firstMs: number; capMs: number \} \}/);
+  // The start makes it once, and its check closes over the node check alone; its wake is the lane's, and nothing else.
   const startup = readFileSync(new URL('../courier/startup.ts', import.meta.url), 'utf8');
   assert.equal(startup.split('createNodeGate(').length - 1, 1);
   assert.ok(
-    startup.includes('createNodeGate(node, { check: () => checkNode(rpc, targets, now), now, log, ...(options.recheck === undefined ? {} : { schedule: options.recheck }) })'),
-    'the gate is given checkNode over the one client, the clock and the log',
+    startup.includes('createNodeGate(node, { check: () => checkNode(rpc, targets, now), now, log, onPass: () => wakeLane(), ...(options.recheck === undefined ? {} : { schedule: options.recheck }) })'),
+    'the gate is given checkNode over the one client, the clock, the log and the wake',
   );
+  assert.deepEqual(startup.match(/wakeLane = [^;]*;/g), ['wakeLane = () => {};', 'wakeLane = () => lane.wake();'], "the wake does nothing before the lane is made, and is the lane's after");
 });
 
 test('the test schedule is read by the tests\' start file alone: no file under courier/ names its setting', () => {
@@ -694,6 +741,124 @@ test('a restart with a Cross whose answer was lost: the node\'s gate is shut, an
     s.proxy.rule('eth_estimateGas', null);
     s.proxy.setFinal(null);
     s.proxy.finalFollows(1n);
+  }
+});
+
+// A bet left waiting by the take, in a life whose node failed its start check: while the gate is shut, the lane
+// reserves nothing, and the bet waits; the pass wakes the lane, and the bet is sent once. Each case runs inside the
+// bet's thirty seconds.
+
+async function betState(db: pg.Pool, bet: string): Promise<string | null> {
+  const { rows } = await db.query<{ bet_state: string | null }>('SELECT bet_state FROM orders WHERE hash = $1', [bet]);
+  return rows[0]?.bet_state ?? null;
+}
+
+/**
+ * A bet left held: a life with a usable node reserves it and is killed at its reservation, before its check. `fail`
+ * then makes the node fail the next life's start check, and that life starts on `schedule`: its take puts the bet
+ * back to waiting, with the gate shut.
+ */
+async function leftHeld(s: Stack, db: pg.Pool, w: ReturnType<typeof namedWitnesses>, fail: () => void, schedule: string): Promise<{ bet: string; run: number; sendsBefore: number }> {
+  await restart(s, '200,1600');
+  await until(() => statusOf(s), (b) => b.node.usable, 5_000, 'a usable node');
+  const market = w.market();
+  await w.quoteIn(market);
+  const B = await w.fresh();
+  await hooksOf(s).arm('after-reservation', 1);
+  const T = await s.rig.time();
+  const answer = await postOrder(s.courier.url, s.rig, B, 'take', { ...orderOn(s.rig, B, { expiry: T + 30n, oddsTick: 196, riskAmount: 10_000n, ...market }), positionType: 1 }, caller());
+  assert.equal(answer.status, 202, JSON.stringify(answer.body));
+  const bet = (answer.body.orderHash as string).toLowerCase();
+  await hooksOf(s).reached('after-reservation');
+  assert.equal(await betState(db, bet), 'held');
+  fail();
+  const sendsBefore = s.proxy.count('eth_sendRawTransaction');
+  const run = await restart(s, schedule, true);
+  const started = await runStarted(db, run);
+  assert.deepEqual([started[0]?.nodeUsable, started[0]?.heldReturnedToWaiting], [false, 1], 'the start: the node failed its check, and the take put the held bet back to waiting');
+  return { bet, run, sendsBefore };
+}
+
+/** Sampled over `ms`: the gate shut, nothing reserved, signed or handed off in this life, and the bet waiting. */
+async function nothingWhileShut(s: Stack, db: pg.Pool, bet: string, sendsBefore: number, ms: number): Promise<void> {
+  for (const end = Date.now() + ms; Date.now() < end; await pause(200)) {
+    const seen = {
+      usable: (await statusOf(s)).node.usable,
+      reservations: reservations(s),
+      signatures: hooksOf(s).signed.length,
+      handOffs: s.proxy.count('eth_sendRawTransaction') - sendsBefore,
+      bet: await betState(db, bet),
+    };
+    assert.deepEqual(seen, { usable: false, reservations: 0, signatures: 0, handOffs: 0, bet: 'waiting' }, 'while the gate is shut: nothing reserved, signed or handed off, and the bet waiting');
+  }
+}
+
+/** After the pass, in the same life: the bet reserved, signed and handed off once, and filled. */
+async function sentOnceAfterPass(s: Stack, w: ReturnType<typeof namedWitnesses>, bet: string, sendsBefore: number, run: number): Promise<void> {
+  await until(() => statusOf(s), (b) => b.node.recheck.state === 'passed', 10_000, 'the pass');
+  await until(async () => reservations(s), (n) => n >= 1, 10_000, 'the bet left waiting reserved after the pass');
+  const end = await w.final(bet, 30_000);
+  assert.equal(end.state, 'confirmed', JSON.stringify(end));
+  const counts = { reservations: reservations(s), signatures: hooksOf(s).signed.length, handOffs: s.proxy.count('eth_sendRawTransaction') - sendsBefore, requests: w.requestsOf(end.tx_hash as string) };
+  assert.deepEqual(counts, { reservations: 1, signatures: 1, handOffs: 1, requests: 1 }, 'the bet left waiting: reserved, signed and handed off once');
+  assert.equal((await statusOf(s)).run?.id, run, 'in the same life');
+}
+
+test("a bet left waiting is not reserved while the node fails a part of its check that the bet's own check does not make; after the pass it is sent once", async () => {
+  const { s, db, w } = await theStack();
+  // The relay's sender slot is read by the node's check alone.
+  let failing = false;
+  s.proxy.rule('eth_getStorageAt', { kind: 'refuseIf', refuse: () => failing, ...REFUSAL });
+  try {
+    const { bet, run, sendsBefore } = await leftHeld(s, db, w, () => (failing = true), '1000,1000');
+    await nothingWhileShut(s, db, bet, sendsBefore, 3_000);
+    assert.ok((await statusOf(s)).node.recheck.rechecks >= 2, 'rechecks failed meanwhile');
+    failing = false;
+    await sentOnceAfterPass(s, w, bet, sendsBefore, run);
+  } finally {
+    failing = false;
+    s.proxy.rule('eth_getStorageAt', null);
+  }
+});
+
+test('a bet left waiting is not reserved while the start check has failed once; the first recheck passes, and the bet is sent once', async () => {
+  const { s, db, w } = await theStack();
+  try {
+    const { bet, run, sendsBefore } = await leftHeld(s, db, w, () => refuseEstimate(s, 2), '4000,4000');
+    await nothingWhileShut(s, db, bet, sendsBefore, 2_500);
+    await sentOnceAfterPass(s, w, bet, sendsBefore, run);
+    assert.equal((await statusOf(s)).node.recheck.rechecks, 1);
+  } finally {
+    s.proxy.rule('eth_estimateGas', null);
+  }
+});
+
+test('a bet left waiting is neither reserved nor refused while the node keeps failing; the pass lifts no hold: with the lane shut by a line, the bet still waits', async () => {
+  const { s, db, w } = await theStack();
+  let shut: string | undefined;
+  try {
+    const { bet, run, sendsBefore } = await leftHeld(s, db, w, () => refuseEstimate(s, Number.POSITIVE_INFINITY), '1000,1000');
+    await nothingWhileShut(s, db, bet, sendsBefore, 3_000);
+    assert.ok((await statusOf(s)).node.recheck.rechecks >= 2, 'rechecks failed meanwhile');
+    // The lane shut by a line, then the node answers well.
+    shut = (await db.query<{ n: string }>(`SELECT max(number)::text AS n FROM events WHERE run = $1`, [run])).rows[0]?.n;
+    await db.query('UPDATE lanes SET shut_line = $2 WHERE sender = $1', [s.env.COURIER_ADDRESS.toLowerCase(), shut]);
+    s.proxy.rule('eth_estimateGas', null);
+    await until(() => statusOf(s), (b) => b.node.recheck.state === 'passed', 10_000, 'the pass');
+    // Sampled over two seconds after the pass: the line holds the lane, and the bet waits.
+    for (const end = Date.now() + 2_000; Date.now() < end; await pause(200)) {
+      assert.deepEqual([reservations(s), await betState(db, bet), (await laneRow(s, db))?.shut_line], [0, 'waiting', shut], 'the line still holds the lane after the pass');
+    }
+    // The line lifted, and the courier started again: the bet is sent once.
+    await db.query('UPDATE lanes SET shut_line = NULL WHERE sender = $1', [s.env.COURIER_ADDRESS.toLowerCase()]);
+    shut = undefined;
+    await restart(s, '200,1600');
+    const end = await w.final(bet, 30_000);
+    assert.equal(end.state, 'confirmed', JSON.stringify(end));
+    assert.deepEqual([s.proxy.count('eth_sendRawTransaction') - sendsBefore, w.requestsOf(end.tx_hash as string)], [1, 1], 'handed off once');
+  } finally {
+    s.proxy.rule('eth_estimateGas', null);
+    if (shut !== undefined) await db.query('UPDATE lanes SET shut_line = NULL WHERE sender = $1', [s.env.COURIER_ADDRESS.toLowerCase()]);
   }
 });
 

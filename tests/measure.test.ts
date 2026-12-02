@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
+import pg from 'pg';
 import { encodeFunctionData, getAddress, keccak256, toHex, type Abi, type Address, type Hex } from 'viem';
 import {
   BoundReached,
@@ -24,14 +25,19 @@ import {
   RIG_SIZES,
   SAVED_ANCHOR_READS,
   SCHEDULE,
+  isWholeCross,
+  savedInventory,
+  savedTransactionFault,
   type MeasureRecord,
 } from '../courier/chain/measure';
+import { RELAY_ABI } from '../courier/chain/abi';
 import { ANSWER_CAP_BYTES, createJsonRpc } from '../courier/chain/rpc';
 import { readSet } from '../courier/chain/set';
 import { main } from '../scripts/measure-node';
 import { orderOn, sign, type Order } from './support/orders';
 import { startProxy, type ChainProxy } from './support/proxy';
 import { startRig, type Rig } from './support/rig';
+import { testServer } from './support/database';
 
 // `yarn measure:node`, read only: its settings, its bound on attempts, its
 // record and its printed lines, on synthetic records and on the rig. The rig
@@ -190,10 +196,17 @@ test('a setting missing or invalid is named, never its value, and the node is as
   }
 });
 
-test('the saved heights are read from these columns and JSON paths of the open Crosses, each in the schema', async () => {
+test('the saved anchors are read from these columns and JSON paths of the lanes and the Crosses, each in the schema', async () => {
   assert.deepEqual(
     [...SAVED_ANCHOR_READS],
     [
+      'lanes.sender',
+      'lanes.verified_nonce_to',
+      'lanes.verified_block_number',
+      'lanes.verified_block_hash',
+      'crosses.bet_hash',
+      'crosses.sender',
+      'crosses.nonce',
       'crosses.state',
       'crosses.block_number',
       'crosses.block_hash',
@@ -203,6 +216,9 @@ test('the saved heights are read from these columns and JSON paths of the open C
       'crosses.final_block_number',
       'crosses.final_block_hash',
       'crosses.replaced_by',
+      'crosses.replaced_by_ours',
+      "crosses.recorded -> 'replacedByBlock' ->> 'number'",
+      "crosses.recorded -> 'replacedByBlock' ->> 'hash'",
       "crosses.checked -> 'send' -> 'nonce' -> 'final' ->> 'number'",
       "crosses.checked -> 'send' -> 'nonce' -> 'final' ->> 'hash'",
     ],
@@ -210,13 +226,22 @@ test('the saved heights are read from these columns and JSON paths of the open C
   assert.deepEqual([...OPEN_CROSS_STATES], ['signed', 'handing off', 'sent', 'pending', 'unknown']);
   const schema = await readFile(new URL('db/schema.sql', ROOT), 'utf8');
   const crosses = schema.slice(schema.indexOf('CREATE TABLE IF NOT EXISTS crosses ('));
+  const lanes = schema.slice(schema.indexOf('CREATE TABLE IF NOT EXISTS lanes ('), schema.indexOf('CREATE TABLE IF NOT EXISTS crosses ('));
   for (const read of SAVED_ANCHOR_READS) {
-    const column = read.replace(/^crosses\./, '').split(' ')[0] as string;
-    assert.match(crosses, new RegExp(`(^|\\n)\\s+${column}\\s`), `crosses.${column} is in the schema`);
+    const [table, path] = read.split('.') as [string, string];
+    const column = path.split(' ')[0] as string;
+    const inTable = new RegExp(`(^|\\n)\\s+${column}\\s`).test(table === 'lanes' ? lanes : crosses) || schema.includes(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS ${column} `);
+    assert.ok(inTable, `${table}.${column} is in the schema`);
   }
   // The search's anchor is the path the lane's own reconciliation reads (courier/send/outcome.ts, unusedAtOf).
   const outcome = await readFile(new URL('courier/send/outcome.ts', ROOT), 'utf8');
   assert.match(outcome, /send\?: \{ nonce\?: \{ final\?: \{ number\?: string; hash\?: string \}/);
+  // The block that explains a nonce is the path the nonce proof reads (courier/send/checks.ts, explainingBlock), and
+  // the Crosses it reads are its key's at or above the lane's watermark (courier/records/crosses.ts, crossesOfKey).
+  const checks = await readFile(new URL('courier/send/checks.ts', ROOT), 'utf8');
+  assert.match(checks, /replacedByBlock\?: \{ number\?: string; hash\?: string \}/);
+  const records = await readFile(new URL('courier/records/crosses.ts', ROOT), 'utf8');
+  assert.match(records, /FROM crosses c WHERE c\.sender = \$1 AND c\.nonce >= \$2/);
   for (const state of OPEN_CROSS_STATES) assert.ok(crosses.includes(`'${state}'`), `${state} is a state of the schema`);
 });
 
@@ -553,6 +578,154 @@ test('a sender with used nonces, and a Cross from a replay payload: each nonce f
   assert.deepEqual(record.measurement.excluded, ["read C's live answer (no market exists on the set yet)"]);
   assert.equal(record.measurement.complete, true);
   assert.deepEqual(record.unresolved, ['saved state not examined (no database)']);
+});
+
+// ──────────────────────────── the replay: the relay's Cross, whole, at its anchor ────────────────────────────
+
+/** A replay file beside the rig's, the same but for what `change` sets. */
+async function replayWith(change: (r: { provenance: string; sender: string; anchor: { number: string; hash: string }; data: Hex }) => void): Promise<string> {
+  const r = JSON.parse(await readFile(replayFile, 'utf8')) as { provenance: string; sender: string; anchor: { number: string; hash: string }; data: Hex };
+  change(r);
+  const file = join(await mkdtemp(join(tmpdir(), 'measure-replay-')), 'replay.json');
+  await writeFile(file, JSON.stringify(r));
+  return file;
+}
+
+test("only the relay's cross, whole, is a replay: a getter that answers, a Cross cut short and a Cross with bytes after it are refused before the node is asked anything; exit 2", async () => {
+  const whole = (JSON.parse(await readFile(replayFile, 'utf8')) as { data: Hex }).data;
+  assert.equal(isWholeCross(whole), true, "the rig's Cross is whole");
+  const getter = encodeFunctionData({ abi: RELAY_ABI, functionName: 's_sender' });
+  // The getter answers at the rig: a call that succeeds is not, by that, a Cross.
+  assert.equal(((await rig.rpc('eth_call', [{ to: rig.addresses.relay, data: getter }, 'latest'])) as string).length, 66);
+  const refused: Array<[string, Hex]> = [
+    ['a getter of the relay', getter],
+    ['a Cross cut short', whole.slice(0, -64) as Hex],
+    ['a Cross with a word after it', `${whole}${'00'.repeat(32)}` as Hex],
+  ];
+  for (const [what, data] of refused) {
+    assert.equal(isWholeCross(data), false, what);
+    const file = await replayWith((r) => (r.data = data));
+    const out: string[] = [];
+    const asked = proxy.count();
+    const code = await main(env({ CROSS_REPLAY_FILE: file }), { out: (l) => out.push(l), runs, commit: () => 'the commit under test', measure: { sleep: async () => undefined, ladder: LADDER } });
+    assert.deepEqual([code, out], [2, ['measure:node: settings: CROSS_REPLAY_FILE is invalid']], what);
+    assert.equal(proxy.count() - asked, 0, `${what}: the node is asked nothing`);
+  }
+});
+
+test("a replay whose anchor names a hash that is not the chain's block at its number: the Cross is not tried, it is unavailable, and readiness is unresolved", async () => {
+  const file = await replayWith((r) => (r.anchor.hash = fixtureHash('not the block at this number')));
+  const { code, record } = await measured({ COURIER_ADDRESS: used, COURIER_ADDRESS_ROLE: 'courier', CROSS_REPLAY_FILE: file });
+  assert.equal(code, 1);
+  const replayed = record.cross.find((c) => c.fixture === 'replay');
+  assert.deepEqual([replayed?.at, replayed?.reached, replayed?.call, replayed?.estimate], ['replay anchor', 'unavailable', 'not run', 'not run']);
+  assert.ok(record.unresolved.includes("the replay's anchor is not the chain's block at its number"), JSON.stringify(record.unresolved));
+  assert.ok(!record.measurement.scope.includes('the executable Cross, from the replay payload at its anchor'));
+});
+
+// ──────────────────────────── the saved anchors: which, and whether each holds on the node ────────────────────────────
+
+test("the saved anchors in a snapshot's rows: a lane's watermark alone; a Cross at an outcome by the block that explains its nonce and the transaction in it; none for a Cross that explains no nonce", () => {
+  const lane = { sender: fixtureAddress('lane').toLowerCase(), nonce_to: '5', w_number: '100', w_hash: fixtureHash('block 100') };
+  const by = (label: string) => `Cross ${fixtureHash(label)}`;
+  const alone = savedInventory([lane], [], 'a snapshot');
+  assert.deepEqual(alone, { heights: [{ number: 100n, hash: fixtureHash('block 100'), requiredBy: [`lane ${lane.sender}: its watermark`] }], transactions: [], snapshot: 'a snapshot' });
+  assert.deepEqual(savedInventory([{ ...lane, nonce_to: '0', w_number: null, w_hash: null }], [], 's').heights, [], 'a lane with no watermark yet names no block');
+  const rows: Array<Record<string, unknown>> = [
+    { bet_hash: fixtureHash('confirmed'), state: 'confirmed', tx_hash: fixtureHash('tx 1'), receipt_number: '120', receipt_hash: fixtureHash('block 120') },
+    { bet_hash: fixtureHash('replaced by another'), state: 'replaced', replaced_by: fixtureHash('tx 2'), replaced_by_ours: false, replaced_number: '121', replaced_hash: fixtureHash('block 121') },
+    // Controls: none of these explains a nonce.
+    { bet_hash: fixtureHash('not sent'), state: 'not sent', tx_hash: fixtureHash('tx 3') },
+    { bet_hash: fixtureHash('expired unmined'), state: 'expired unmined', tx_hash: fixtureHash('tx 4') },
+    { bet_hash: fixtureHash('replaced by ours'), state: 'replaced', tx_hash: fixtureHash('tx 5'), replaced_by: fixtureHash('tx 6'), replaced_by_ours: true, replaced_number: '122', replaced_hash: fixtureHash('block 122') },
+  ];
+  const found = savedInventory([lane], rows, 's');
+  assert.deepEqual(
+    found.heights.map((h) => [h.number, h.requiredBy]),
+    [
+      [100n, [`lane ${lane.sender}: its watermark`]],
+      [120n, [`${by('confirmed')}: its receipt's block, which explains its nonce`]],
+      [121n, [`${by('replaced by another')}: the block that explains its nonce`]],
+    ],
+  );
+  assert.deepEqual(
+    found.transactions.map((t) => [t.hash, t.block?.number ?? null, t.requiredBy]),
+    [
+      [fixtureHash('tx 1'), 120n, [`${by('confirmed')}: its transaction`]],
+      [fixtureHash('tx 2'), 121n, [`${by('replaced by another')}: the transaction that took its nonce`]],
+    ],
+  );
+});
+
+test("a saved transaction holds only where its transaction, its receipt, the block its record names and the chain's block at that number agree: an agreeing control, a mismatched block, and an orphaned receipt", async () => {
+  const W = rig.account(73);
+  await rig.fund(W);
+  const hash = await rig.write(W, rig.addresses.coin, rig.abis.TestCoin as Abi, 'approve', [W.address, 1n]);
+  const receipt = (await rig.rpc('eth_getTransactionReceipt', [hash])) as { blockNumber: Hex; blockHash: Hex };
+  const at = { number: BigInt(receipt.blockNumber), hash: receipt.blockHash.toLowerCase() as Hex };
+  const rpc = createJsonRpc(`${proxy.url}/no-print-7f3a`);
+  const canonical = async (n: bigint) => ((await rig.rpc('eth_getBlockByNumber', [`0x${n.toString(16)}`, false])) as { hash: Hex } | null)?.hash ?? null;
+  const fault = (block: { number: bigint; hash: Hex } | null) => savedTransactionFault(rpc, { hash, block, requiredBy: ['a test record'] }, canonical);
+  assert.equal(await fault(at), null, 'the agreeing control: the block its record names');
+  assert.equal(await fault(null), null, 'the agreeing control: a record that names no block');
+  assert.equal(await fault({ number: at.number + 1n, hash: at.hash }), 'its receipt is not in the block its record names', 'a mismatched number');
+  assert.equal(await fault({ number: at.number, hash: fixtureHash('another block') }), 'its receipt is not in the block its record names', 'a mismatched hash');
+  // An orphaned receipt: the node answers the transaction and its receipt in a block at that number that is not the chain's, and the record names it.
+  const orphan = fixtureHash('an orphaned block');
+  const moved = (_: unknown[], r: unknown) => (r === null ? r : { ...(r as Record<string, unknown>), blockHash: orphan });
+  proxy.rule('eth_getTransactionByHash', { kind: 'rewriteResult', result: moved });
+  proxy.rule('eth_getTransactionReceipt', { kind: 'rewriteResult', result: moved });
+  try {
+    assert.equal(await fault({ number: at.number, hash: orphan }), "its receipt's block is not the chain's block at its number", 'an orphaned receipt');
+  } finally {
+    proxy.rule('eth_getTransactionByHash', null);
+    proxy.rule('eth_getTransactionReceipt', null);
+  }
+});
+
+test("the saved anchors read from a database in one snapshot: a lane's watermark alone is one anchor, and holds at the rig; a Cross at an outcome at or above the watermark adds its two, each named with its record; one below the watermark and one that explains no nonce add none", async () => {
+  const server = testServer();
+  try {
+    const { url } = await server.createWithSchema('measure_saved');
+    const db = new pg.Pool({ connectionString: url, max: 1 });
+    try {
+      const head = (await rig.rpc('eth_getBlockByNumber', ['latest', false])) as { number: Hex; hash: Hex };
+      const lane = fixtureAddress('the saved lane').toLowerCase();
+      await db.query('INSERT INTO lanes (sender, epoch, verified_nonce_to, verified_block_number, verified_block_hash) VALUES ($1, 1, 5, $2, $3)', [lane, BigInt(head.number).toString(), head.hash.toLowerCase()]);
+      const alone = (await measured({ DATABASE_URL: url })).record.savedHeights;
+      assert.deepEqual(alone, { read: true, complete: true, required: 1, examined: 1, omitted: 0, snapshot: alone.snapshot, faults: [] }, "the lane's watermark alone");
+      // Three Crosses of the lane's key at an outcome: confirmed at nonce 5, the watermark; confirmed at nonce 4, below it; not sent at nonce 6.
+      const cross = async (label: string, nonce: number, state: string, extra: Record<string, unknown>) => {
+        const bet = fixtureHash(label);
+        await db.query(
+          `INSERT INTO orders (hash, role, account, game_id, scorer, line_ticks, position_type, odds_tick, risk_amount, nonce, expiry, min_fill, signature, market_key, side, received_block, received_hash, received_time, bet_state)
+           VALUES ($1, 'take', $2, 1, $2, 0, 1, 196, 10000, $3, 1794268800, 0, $4, $5, 1, 100, $5, 1794268000, 'sent')`,
+          [bet, fixtureAddress(`account of ${label}`).toLowerCase(), nonce, `0x${'cc'.repeat(65)}`, fixtureHash(`market of ${label}`)],
+        );
+        const row: Record<string, unknown> = { bet_hash: bet, lane, epoch: 1, reservation: nonce, block_number: 100, block_hash: fixtureHash('block 100'), block_time: 1794268000, state, sender: lane, nonce, ...extra };
+        const columns = Object.keys(row);
+        await db.query(`INSERT INTO crosses (${columns.join(', ')}) VALUES (${columns.map((_, i) => `$${i + 1}`).join(', ')})`, Object.values(row));
+        return bet;
+      };
+      const atMark = await cross('at the watermark', 5, 'confirmed', { tx_hash: fixtureHash('tx at the watermark'), hand_offs: 1, receipt_block_number: 7, receipt_block_hash: fixtureHash('block 7') });
+      await cross('below the watermark', 4, 'confirmed', { tx_hash: fixtureHash('tx below the watermark'), hand_offs: 1, receipt_block_number: 6, receipt_block_hash: fixtureHash('block 6') });
+      await cross('not sent', 6, 'not sent', { not_sent_reason: 'COURIER_RESTARTED' });
+      const saved = (await measured({ DATABASE_URL: url })).record.savedHeights;
+      assert.deepEqual([saved.read, saved.required, saved.examined, saved.omitted, saved.complete], [true, 3, 3, 0, false]);
+      // The fixture's receipt block is not the chain's block 7, and the node has no transaction of its hash: each named with its record.
+      assert.deepEqual(
+        saved.faults?.map((f) => [f.what, f.requiredBy, f.why]),
+        [
+          [`block 7 ${fixtureHash('block 7')}`, [`Cross ${atMark}: its receipt's block, which explains its nonce`], "not the chain's block at its number"],
+          [`transaction ${fixtureHash('tx at the watermark')}`, [`Cross ${atMark}: its transaction`], 'no transaction of its hash'],
+        ],
+      );
+    } finally {
+      await db.end();
+    }
+  } finally {
+    await server.end();
+  }
 });
 
 test('a failure before the chain id: the chain id, the set and the count stay null, it is named, and the run ends with exit 1 and its real counts', async () => {

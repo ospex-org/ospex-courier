@@ -152,8 +152,10 @@ export async function startService(env: Record<string, string | undefined>, opti
   const node = await checkNode(rpc, targets, now);
   log(`courier: the node ${node.usable ? 'honours' : 'does not honour'} every request the pre-check makes at a block's hash; override ${node.overrideTaken.ok ? 'taken' : 'not taken'}`);
   // The node's gate. A start check that failed is made again by itself, whole, one attempt at a time; the gate opens on
-  // one complete pass, and every reader of the verdict reads the gate's. It opens no other hold.
-  const gate = createNodeGate(node, { check: () => checkNode(rpc, targets, now), now, log, ...(options.recheck === undefined ? {} : { schedule: options.recheck }) });
+  // one complete pass, and every reader of the verdict reads the gate's. It opens no other hold. Its pass wakes the lane,
+  // once the lane is made: the bets left waiting go on under the lane's own checks.
+  let wakeLane = () => {};
+  const gate = createNodeGate(node, { check: () => checkNode(rpc, targets, now), now, log, onPass: () => wakeLane(), ...(options.recheck === undefined ? {} : { schedule: options.recheck }) });
 
   // The key: its two settings, read here and nowhere else, the keystore opened at once and the key turned into the
   // signer's account, which is all that is kept. Once it is open the two settings leave this process's environment.
@@ -182,12 +184,13 @@ export async function startService(env: Record<string, string | undefined>, opti
     store,
     key: config.courierAddress,
     run,
-    check: { chain, rpc, set, published, overrideTaken: () => gate.verdict().overrideTaken.ok },
+    check: { chain, rpc, set, published, overrideTaken: () => gate.verdict().overrideTaken.ok, nodeUsable: () => gate.verdict().usable },
     hooks: options.hooks ?? NO_HOOKS,
     signer,
     log,
   });
   laneHeld = () => lane.held();
+  wakeLane = () => lane.wake();
   let taken;
   try {
     // The start's record keeps every part of the start check that failed, the optional override included, with the
@@ -235,7 +238,8 @@ export async function startService(env: Record<string, string | undefined>, opti
   });
   const address = server.address();
   const port = typeof address === 'object' && address !== null ? address.port : config.port;
-  // The runner, woken once the take is done: it checks the bets the take found waiting, in record order.
+  // The runner, woken once the take is done: it checks the bets the take found waiting, in record order. While the
+  // node's gate is shut it settles what is open and reserves nothing; the gate's pass wakes it again.
   lane.wake();
 
   let closing: Promise<void> | null = null;

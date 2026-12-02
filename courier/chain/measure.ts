@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import { encodeFunctionData, getAddress, isAddress, keccak256, toHex, type Address, type Hex } from 'viem';
+import { decodeFunctionData, encodeFunctionData, getAddress, isAddress, keccak256, toHex, type Address, type Hex } from 'viem';
 import { isAcceptableRpcUrl } from '../config';
 import { marketKey } from '../orders/order';
 import type { Conditions } from '../records/conditions';
@@ -83,7 +83,16 @@ export interface MeasureRecord {
       verdict: string;
     }[];
   };
-  savedHeights: { read: boolean; complete: boolean; required: number | null; examined: number | null; omitted: number | null; snapshot: string | null };
+  savedHeights: {
+    read: boolean;
+    complete: boolean;
+    required: number | null;
+    examined: number | null;
+    omitted: number | null;
+    snapshot: string | null;
+    /** Where the database was read: each anchor that did not hold, with the saved records that need it. */
+    faults?: Array<{ what: string; requiredBy: string[]; why: string }>;
+  };
   interval: { headers: number; meanSeconds: number; least: number; most: number } | null;
   finality: { polls: number; lagBlocks: { least: number; most: number; mean: number }; headWasFinal: number; countAtOneHash: { hash: Hex; agreed: number; differed: number } } | null;
   probe: { tries: number; forThatBlock: number; forAnother: number; refused: number } | null;
@@ -244,8 +253,23 @@ export function readMeasureSettings(env: Record<string, string | undefined>): { 
 }
 
 /**
+ * Whether call data is the relay's `cross` and nothing else: its selector the function's, and its arguments whole, so
+ * that they decode and encode again to the same bytes. Another of the relay's functions, or a Cross whose arguments
+ * are cut, padded or malformed, is not.
+ */
+export function isWholeCross(data: Hex): boolean {
+  try {
+    const decoded = decodeFunctionData({ abi: RELAY_ABI, data });
+    return decoded.functionName === 'cross' && encodeFunctionData({ abi: RELAY_ABI, functionName: 'cross', args: decoded.args }).toLowerCase() === data.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+/**
  * The file CROSS_REPLAY_FILE names: `{ "provenance", "sender", "anchor": { "number", "hash" }, "data" }`, the
- * Cross's call data whole. Null where it cannot be read or is not that shape; nothing of its text is printed.
+ * Cross's call data whole. Null where it cannot be read or is not that shape, or where its data is not the relay's
+ * `cross` whole; nothing of its text is printed, and the node is asked nothing.
  */
 export async function loadReplay(path: string): Promise<Replay | null> {
   let raw: unknown;
@@ -259,7 +283,7 @@ export async function loadReplay(path: string): Promise<Replay | null> {
   if (r === null || anchor === null) return null;
   if (typeof r.provenance !== 'string' || r.provenance.trim() === '' || typeof r.sender !== 'string' || !isAddress(r.sender)) return null;
   if (typeof anchor.number !== 'string' || !/^[0-9]{1,20}$/.test(anchor.number) || typeof anchor.hash !== 'string' || !HASH.test(anchor.hash)) return null;
-  if (typeof r.data !== 'string' || !DATA.test(r.data) || r.data.length < 10) return null;
+  if (typeof r.data !== 'string' || !DATA.test(r.data) || r.data.length < 10 || !isWholeCross(r.data as Hex)) return null;
   return { provenance: r.provenance.trim(), sender: getAddress(r.sender), anchor: { number: BigInt(anchor.number), hash: anchor.hash.toLowerCase() as Hex }, data: r.data.toLowerCase() as Hex };
 }
 
@@ -295,12 +319,22 @@ export function requestCounter(): { before: (method: string) => void; total(): n
 // ──────────────────────────── the saved heights ────────────────────────────
 
 /**
- * Every column and JSON path the saved heights are read from, in the crosses that reconciliation still needs: those
- * not yet at an outcome. The Cross's block H (its amounts are in use until its outcome), its transaction by hash,
- * the receipt's block, the final block its last look read, the transaction that took its nonce, and the final block
- * at which its pre-check found the nonce unused (the search's anchor).
+ * Every column and JSON path the saved anchors are read from: what reconciliation of a pending Cross and of the key's
+ * used nonces still reads. Each lane's watermark, a final block named by number and hash. Every Cross not yet at an
+ * outcome: its block H (its amounts are in use until its outcome), its transaction by hash, the receipt's block, the
+ * final block its last look read, the transaction that took its nonce, and the final block at which its pre-check
+ * found the nonce unused (the search's anchor). And every Cross of a lane's key at or above the lane's watermark,
+ * whatever its state: the block that explains its nonce (courier/send/checks.ts, explainingBlock), and the
+ * transaction in it.
  */
 export const SAVED_ANCHOR_READS = [
+  'lanes.sender',
+  'lanes.verified_nonce_to',
+  'lanes.verified_block_number',
+  'lanes.verified_block_hash',
+  'crosses.bet_hash',
+  'crosses.sender',
+  'crosses.nonce',
   'crosses.state',
   'crosses.block_number',
   'crosses.block_hash',
@@ -310,27 +344,97 @@ export const SAVED_ANCHOR_READS = [
   'crosses.final_block_number',
   'crosses.final_block_hash',
   'crosses.replaced_by',
+  'crosses.replaced_by_ours',
+  "crosses.recorded -> 'replacedByBlock' ->> 'number'",
+  "crosses.recorded -> 'replacedByBlock' ->> 'hash'",
   "crosses.checked -> 'send' -> 'nonce' -> 'final' ->> 'number'",
   "crosses.checked -> 'send' -> 'nonce' -> 'final' ->> 'hash'",
 ] as const;
 
-/** The states whose Cross is not yet at an outcome: the ones whose anchors reconciliation reads. */
+/** The states whose Cross is not yet at an outcome: every anchor of theirs is read. */
 export const OPEN_CROSS_STATES = ['signed', 'handing off', 'sent', 'pending', 'unknown'] as const;
 
-const SAVED_ANCHORS_SQL = `SELECT block_number::text AS h_number, block_hash AS h_hash, tx_hash,
-  receipt_block_number::text AS receipt_number, receipt_block_hash AS receipt_hash,
-  final_block_number::text AS final_number, final_block_hash AS final_hash, replaced_by,
-  checked -> 'send' -> 'nonce' -> 'final' ->> 'number' AS anchor_number,
-  checked -> 'send' -> 'nonce' -> 'final' ->> 'hash' AS anchor_hash
-  FROM crosses WHERE state = ANY($1::text[]) ORDER BY bet_hash`;
+const SAVED_LANES_SQL = `SELECT sender, verified_nonce_to::text AS nonce_to, verified_block_number::text AS w_number, verified_block_hash AS w_hash
+  FROM lanes ORDER BY lanes.sender`;
+
+const SAVED_CROSSES_SQL = `SELECT c.bet_hash, c.state, c.block_number::text AS h_number, c.block_hash AS h_hash, c.tx_hash,
+  c.receipt_block_number::text AS receipt_number, c.receipt_block_hash AS receipt_hash,
+  c.final_block_number::text AS final_number, c.final_block_hash AS final_hash, c.replaced_by, c.replaced_by_ours,
+  c.recorded -> 'replacedByBlock' ->> 'number' AS replaced_number, c.recorded -> 'replacedByBlock' ->> 'hash' AS replaced_hash,
+  c.checked -> 'send' -> 'nonce' -> 'final' ->> 'number' AS anchor_number,
+  c.checked -> 'send' -> 'nonce' -> 'final' ->> 'hash' AS anchor_hash
+  FROM crosses c LEFT JOIN lanes l ON l.sender = c.sender
+  WHERE c.state = ANY($1::text[]) OR c.nonce >= l.verified_nonce_to
+  ORDER BY c.bet_hash`;
+
+/** A saved block reconciliation reads, and each saved record that needs it. */
+export interface SavedAnchor {
+  number: bigint;
+  hash: Hex;
+  requiredBy: string[];
+}
+
+/** A saved transaction reconciliation reads by hash, the block its record names for it where one does, and each saved record that needs it. */
+export interface SavedTransaction {
+  hash: Hex;
+  block: { number: bigint; hash: Hex } | null;
+  requiredBy: string[];
+}
 
 export interface SavedAnchors {
-  heights: Array<{ number: bigint; hash: Hex }>;
-  transactions: Hex[];
+  heights: SavedAnchor[];
+  transactions: SavedTransaction[];
   snapshot: string;
 }
 
-/** The anchors, in one read-only snapshot of the database: every open Cross, never a newest few. */
+/**
+ * The anchors in the rows one snapshot read, each with the saved records that need it: each lane's watermark; every
+ * anchor and transaction of a Cross not yet at an outcome; and, for a Cross at or above its lane's watermark that is
+ * at one, the block that explains its nonce and the transaction in it. A Cross that explains no nonce, not sent,
+ * expired unmined or replaced by another of the courier's own, needs none; nor does one below the watermark.
+ */
+export function savedInventory(lanes: ReadonlyArray<Record<string, unknown>>, crosses: ReadonlyArray<Record<string, unknown>>, snapshot: string): SavedAnchors {
+  const heights = new Map<string, SavedAnchor>();
+  const transactions = new Map<string, SavedTransaction>();
+  const named = (n: unknown, h: unknown): { number: bigint; hash: Hex } | null =>
+    typeof n === 'string' && /^[0-9]+$/.test(n) && typeof h === 'string' && HASH.test(h) ? { number: BigInt(n), hash: h.toLowerCase() as Hex } : null;
+  const height = (b: { number: bigint; hash: Hex } | null, by: string) => {
+    if (b === null) return;
+    const seen = heights.get(b.hash) ?? { ...b, requiredBy: [] };
+    seen.requiredBy.push(by);
+    heights.set(b.hash, seen);
+  };
+  const transaction = (t: unknown, block: { number: bigint; hash: Hex } | null, by: string) => {
+    if (typeof t !== 'string' || !HASH.test(t)) return;
+    const key = `${t.toLowerCase()} ${block?.hash ?? 'no block'}`;
+    const seen = transactions.get(key) ?? { hash: t.toLowerCase() as Hex, block, requiredBy: [] };
+    seen.requiredBy.push(by);
+    transactions.set(key, seen);
+  };
+  for (const l of lanes) height(named(l.w_number, l.w_hash), `lane ${String(l.sender)}: its watermark`);
+  for (const c of crosses) {
+    const by = `Cross ${String(c.bet_hash)}`;
+    const receipt = named(c.receipt_number, c.receipt_hash);
+    const replacedAt = named(c.replaced_number, c.replaced_hash);
+    if ((OPEN_CROSS_STATES as readonly unknown[]).includes(c.state)) {
+      height(named(c.h_number, c.h_hash), `${by}: its block`);
+      height(receipt, `${by}: its receipt's block`);
+      height(named(c.final_number, c.final_hash), `${by}: the final block its last look read`);
+      height(named(c.anchor_number, c.anchor_hash), `${by}: the search's anchor`);
+      transaction(c.tx_hash, receipt, `${by}: its transaction`);
+      transaction(c.replaced_by, replacedAt, `${by}: the transaction that took its nonce`);
+    } else if ((c.state === 'confirmed' || c.state === 'reverted') && receipt !== null) {
+      height(receipt, `${by}: its receipt's block, which explains its nonce`);
+      transaction(c.tx_hash, receipt, `${by}: its transaction`);
+    } else if (c.state === 'replaced' && c.replaced_by_ours === false && replacedAt !== null) {
+      height(replacedAt, `${by}: the block that explains its nonce`);
+      transaction(c.replaced_by, replacedAt, `${by}: the transaction that took its nonce`);
+    }
+  }
+  return { heights: [...heights.values()], transactions: [...transactions.values()], snapshot };
+}
+
+/** The anchors, in one read-only snapshot of the database: every lane and every Cross that bears on them, never a newest few. */
 export async function readSavedAnchors(database: { url: string; caFile: string | undefined }): Promise<SavedAnchors> {
   const authority = databaseAuthority(new URL(database.url), database.caFile);
   const pool = openPool(database.url, authority?.pem ?? null, 1);
@@ -338,26 +442,34 @@ export async function readSavedAnchors(database: { url: string; caFile: string |
   try {
     await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
     const snapshot = (await client.query<{ s: string }>('SELECT pg_current_snapshot()::text AS s')).rows[0]?.s ?? '';
-    const { rows } = await client.query<Record<string, string | null>>(SAVED_ANCHORS_SQL, [[...OPEN_CROSS_STATES]]);
+    const lanes = (await client.query<Record<string, unknown>>(SAVED_LANES_SQL)).rows;
+    const crosses = (await client.query<Record<string, unknown>>(SAVED_CROSSES_SQL, [[...OPEN_CROSS_STATES]])).rows;
     await client.query('COMMIT');
-    const heights = new Map<string, { number: bigint; hash: Hex }>();
-    const transactions = new Set<string>();
-    const height = (n: string | null | undefined, h: string | null | undefined) => {
-      if (n === null || n === undefined || h === null || h === undefined || !/^[0-9]+$/.test(n) || !HASH.test(h)) return;
-      heights.set(h.toLowerCase(), { number: BigInt(n), hash: h.toLowerCase() as Hex });
-    };
-    for (const r of rows) {
-      height(r.h_number, r.h_hash);
-      height(r.receipt_number, r.receipt_hash);
-      height(r.final_number, r.final_hash);
-      height(r.anchor_number, r.anchor_hash);
-      for (const t of [r.tx_hash, r.replaced_by]) if (t !== null && t !== undefined && HASH.test(t)) transactions.add(t.toLowerCase());
-    }
-    return { heights: [...heights.values()], transactions: [...transactions] as Hex[], snapshot };
+    return savedInventory(lanes, crosses, snapshot);
   } finally {
     client.release();
     await pool.end();
   }
+}
+
+/**
+ * Why a saved transaction does not hold together on the node, or null where it does: the transaction by its hash and
+ * its receipt, each of that hash and naming one block; the block its record names, where one does; and the chain's
+ * block at that number, which `canonical` reads, being that block.
+ */
+export async function savedTransactionFault(rpc: JsonRpc, t: SavedTransaction, canonical: (number: bigint) => Promise<Hex | null>): Promise<string | null> {
+  const tx = await transactionOf(rpc, t.hash);
+  if (tx === null) return 'no transaction of its hash';
+  if (tx.hash.toLowerCase() !== t.hash.toLowerCase()) return 'the transaction answered has another hash';
+  if (tx.block === null) return 'its transaction is in no block';
+  const receipt = await receiptOf(rpc, t.hash);
+  if (receipt === null) return 'no receipt of its hash';
+  if (receipt.transactionHash.toLowerCase() !== t.hash.toLowerCase()) return 'the receipt answered is of another transaction';
+  if (receipt.blockNumber !== tx.block.number || receipt.blockHash.toLowerCase() !== tx.block.hash.toLowerCase()) return 'its transaction and its receipt name different blocks';
+  if (t.block !== null && (t.block.number !== receipt.blockNumber || t.block.hash.toLowerCase() !== receipt.blockHash.toLowerCase())) return 'its receipt is not in the block its record names';
+  const atNumber = await canonical(receipt.blockNumber);
+  if (atNumber === null || atNumber.toLowerCase() !== receipt.blockHash.toLowerCase()) return "its receipt's block is not the chain's block at its number";
+  return null;
 }
 
 // ──────────────────────────── the run ────────────────────────────
@@ -857,39 +969,44 @@ export async function measureNode(settings: MeasureSettings, options: MeasureOpt
     // Room for the rows after this one: the lag (140), the probe (600), the fixtures (3) and the Cross (8).
     const room = () => MEASURE_BOUND - counter.total() - 751;
     let examined = 0;
-    let failures = 0;
+    // Each anchor that did not hold, with the saved records that need it.
+    const faults: Array<{ what: string; requiredBy: string[]; why: string }> = [];
     for (const h of anchors.heights) {
       if (room() < 2) break;
+      const what = `block ${h.number} ${h.hash}`;
       try {
         const full = await block(h.number, true);
-        if (full === null || full.header.hash !== h.hash) failures += 1;
+        if (full === null || full.header.hash.toLowerCase() !== h.hash) faults.push({ what, requiredBy: h.requiredBy, why: "not the chain's block at its number" });
         // The state at that saved hash, read through the header the numbered block gave.
         else await multicallAt(rpc, full.header, []).catch((err: unknown) => {
           if (err instanceof BoundReached) throw err;
-          failures += 1;
+          faults.push({ what, requiredBy: h.requiredBy, why: `its state: ${failed(err)}` });
         });
       } catch (err) {
         if (err instanceof BoundReached) throw err;
-        failures += 1;
+        faults.push({ what, requiredBy: h.requiredBy, why: failed(err) });
       }
       examined += 1;
     }
+    // Each transaction with its receipt and the chain's block at the receipt's number: three requests.
+    const canonical = async (n: bigint) => (await block(n, false))?.header.hash ?? null;
     for (const t of anchors.transactions) {
-      if (room() < 2) break;
+      if (room() < 3) break;
+      const what = `transaction ${t.hash}`;
       try {
-        if ((await transactionOf(rpc, t)) === null) failures += 1;
-        if ((await receiptOf(rpc, t)) === null) failures += 1;
+        const why = await savedTransactionFault(rpc, t, canonical);
+        if (why !== null) faults.push({ what, requiredBy: t.requiredBy, why });
       } catch (err) {
         if (err instanceof BoundReached) throw err;
-        failures += 1;
+        faults.push({ what, requiredBy: t.requiredBy, why: failed(err) });
       }
       examined += 1;
     }
     const omitted = required - examined;
-    record.savedHeights = { read: true, complete: omitted === 0 && failures === 0, required, examined, omitted, snapshot: anchors.snapshot };
+    record.savedHeights = { read: true, complete: omitted === 0 && faults.length === 0, required, examined, omitted, snapshot: anchors.snapshot, faults };
     if (omitted > 0) missing.push(`the saved heights: ${omitted} of ${required} anchors not examined within the bound`);
-    if (failures > 0) missing.push(`the saved heights: ${failures} reads failed or did not match`);
-    scope.push('the saved heights of every open Cross, in one read-only snapshot');
+    if (faults.length > 0) missing.push(`the saved heights: ${faults.length} reads failed or did not match`);
+    scope.push("the saved anchors that reconciliation reads: each lane's watermark, every open Cross, and every Cross at or above its lane's watermark, in one read-only snapshot");
   }
 
   async function lag(): Promise<void> {
@@ -1017,13 +1134,18 @@ export async function measureNode(settings: MeasureSettings, options: MeasureOpt
       }
       if (options.replay !== null) {
         const r = options.replay;
-        const anchor: Header = { number: r.anchor.number, hash: r.anchor.hash, parentHash: r.anchor.hash, timestamp: 0n };
-        numberOfHash.set(r.anchor.hash, r.anchor.number.toString());
         const o = set.sender.toLowerCase() !== r.sender.toLowerCase() ? { [set.relay]: { stateDiff: { [`0x${RELAY_SENDER_SLOT.toString(16).padStart(64, '0')}`]: slotWord(r.sender) } } } : undefined;
-        const t = await tried(r.data, r.sender, anchor, o);
-        record.cross.push({ at: 'replay anchor', anchor: { number: r.anchor.number.toString(), hash: r.anchor.hash }, fixture: 'replay', provenance: r.provenance, override: o === undefined ? 'none' : 'relay sender set', reached: t.ran ? 'executable' : t.refused ? 'early refusal' : 'unavailable', call: t.call, estimate: t.estimate });
-        if (!t.ran) qualification.push('the replay Cross did not reach its executable path');
-        else scope.push('the executable Cross, from the replay payload at its anchor');
+        // The anchor names its block by number and hash: the Cross is tried only where the chain's block at that number is that hash.
+        const named = await block(r.anchor.number, false);
+        if (named === null || named.header.hash.toLowerCase() !== r.anchor.hash.toLowerCase()) {
+          record.cross.push({ at: 'replay anchor', anchor: { number: r.anchor.number.toString(), hash: r.anchor.hash }, fixture: 'replay', provenance: r.provenance, override: o === undefined ? 'none' : 'relay sender set', reached: 'unavailable', call: 'not run', estimate: 'not run' });
+          qualification.push("the replay's anchor is not the chain's block at its number");
+        } else {
+          const t = await tried(r.data, r.sender, named.header, o);
+          record.cross.push({ at: 'replay anchor', anchor: { number: r.anchor.number.toString(), hash: r.anchor.hash }, fixture: 'replay', provenance: r.provenance, override: o === undefined ? 'none' : 'relay sender set', reached: t.ran ? 'executable' : t.refused ? 'early refusal' : 'unavailable', call: t.call, estimate: t.estimate });
+          if (!t.ran) qualification.push('the replay Cross did not reach its executable path');
+          else scope.push('the executable Cross, from the replay payload at its anchor');
+        }
       } else {
         record.cross.push({ at: 'latest', anchor: { number: latest.number.toString(), hash: latest.hash }, fixture: 'replay', provenance: 'none: no replay payload is named', override: 'none', reached: 'unavailable', call: 'not run', estimate: 'not run' });
       }
