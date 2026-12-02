@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { keccak256, toBytes, type Abi, type AbiFunction, type AbiParameter } from 'viem';
-import { COIN_ABI, CORE_ABI, GAMES_ABI, MARKETS_ABI, MATCHING_ABI, MODULE_TYPES, MULTICALL_ABI, POSITIONS_ABI, RELAY_ABI, SIGNPOST_ABI } from '../courier/chain/abi';
+import { keccak256, toBytes, type Abi, type AbiEvent, type AbiFunction, type AbiParameter } from 'viem';
+import { COIN_ABI, CORE_ABI, CROSS_EVENTS_ABI, GAMES_ABI, MARKETS_ABI, MATCHING_ABI, MODULE_TYPES, MULTICALL_ABI, POSITIONS_ABI, RELAY_ABI, SIGNPOST_ABI } from '../courier/chain/abi';
 import { DECODED_ERRORS } from '../courier/check/decode';
 import { artifact } from './support/rig';
 
@@ -103,3 +103,42 @@ test('every error the bet\'s check decodes is in the courier\'s interface, and s
   }
   assert.equal(named, 29, 'the decoder names twenty-nine errors: the matching contract\'s twenty-one, the positions contract\'s three, the close gate\'s four and the relay\'s one');
 });
+
+// The events of a Cross's receipt, as the courier decodes them, against the module that emits each one. An indexed
+// flag decides whether a value is read from a topic or from the data, so a flag that differs reads a wrong value
+// without any error; each event is its own test, so a red names it. The courier's list is written with parseAbi,
+// which leaves out `indexed` on a value that is not indexed and `anonymous` on the event; the build writes both as
+// false, so ours are read as false where they are absent.
+
+const EMITTERS: Record<string, { file: string; name: string }> = {
+  OrderMatched: { file: 'OspexMatching.sol', name: 'OspexMatching' },
+  OrderSkipped: { file: 'OspexMatching.sol', name: 'OspexMatching' },
+  Crossed: { file: 'OspexMatching.sol', name: 'OspexMatching' },
+  PositionFilled: { file: 'OspexPositions.sol', name: 'OspexPositions' },
+  HeldChanged: { file: 'OspexPositions.sol', name: 'OspexPositions' },
+  PayBackRefused: { file: 'OspexPositions.sol', name: 'OspexPositions' },
+  MarketCreated: { file: 'OspexMarkets.sol', name: 'OspexMarkets' },
+};
+
+const inputsOf = (event: AbiEvent) => event.inputs.map(({ name, type, indexed }) => ({ name, type, indexed: indexed ?? false }));
+
+function eventNamed(abi: Abi, name: string): AbiEvent | undefined {
+  return abi.find((e): e is AbiEvent => e.type === 'event' && e.name === name);
+}
+
+test('the courier reads seven events, and each one has its emitter in this file', () => {
+  const ours = CROSS_EVENTS_ABI.map((e) => e.name).sort();
+  assert.deepEqual(ours, Object.keys(EMITTERS).sort());
+});
+
+for (const [name, emitter] of Object.entries(EMITTERS)) {
+  test(`the event ${name}, as the courier reads it, is the build's: its name, its inputs and their indexed flags`, () => {
+    const ours = eventNamed(CROSS_EVENTS_ABI as Abi, name);
+    const theirs = eventNamed(artifact(emitter.file, emitter.name).abi, name);
+    assert.ok(ours !== undefined, `the courier's interface has no event ${name}`);
+    assert.ok(theirs !== undefined, `${emitter.name}'s build has no event ${name}`);
+    assert.deepEqual(inputsOf(ours), inputsOf(theirs), name);
+    assert.equal(ours.anonymous ?? false, false, `${name}: the courier's is not anonymous`);
+    assert.equal(theirs.anonymous, false, `${name}: the build's is not anonymous`);
+  });
+}
