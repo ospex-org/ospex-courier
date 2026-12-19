@@ -59,6 +59,7 @@ a value in this repository (`.env.example` lists them).
 | `COURIER_ADDRESS` | The courier's key's address: an address, never a key. Required: the courier does not start without it. A bet's check judges the relay's sender against it, and the node's check makes its calls from it. |
 | `COURIER_KEYSTORE_JSON`, `COURIER_KEYSTORE_PASSWORD` | The key: an encrypted keystore, as `cast wallet new` writes one (Web3 Secret Storage v3, scrypt and AES-128-CTR), and its password. Required. The keystore's address must be `COURIER_ADDRESS`, or the start is refused, naming the settings and no value. At start the keystore is opened, the key kept only inside the signer, and both settings leave the process's environment. |
 | `COURIER_LOW_POL` | Under this many POL the key's wallet is reported low. 3 unless set. |
+| `DOOR_ACCOUNTS` | The accounts the door takes new orders from: the word `any`, or 1 to 64 addresses separated by commas. Required: the courier does not start without it. Read once at start, so a change to it takes a restart. The door alone reads it: an order already taken in stands, and stops and reads are open to every account. |
 | `TRACE_CHECK_TRANSACTION` | Optional: a transaction of the chain that reverted with a named error, which the node's check traces to show the node gives a reverted Cross's reason. |
 | `PORT` | Where the process listens. 0 is any free port, which is how the tests start it. |
 | `DATABASE_CA_FILE` | Optional: a file holding the certificate authority the database is verified against, in place of the pinned `db/database-ca.pem`. It can name another authority and nothing else; verification is never off. |
@@ -126,7 +127,8 @@ on the status address): the body's shape and its size (8 KB), the caller's minut
 contract has them (`PRICE_OUT_OF_RANGE`, `STAKE_NOT_IN_LOTS`, `MIN_FILL_ABOVE_STAKE`, `UNKNOWN_MARKET_CONTRACT`,
 `INVALID_LINE`), the signature (`BAD_SIGNATURE`: not in the form the contract takes, or, for an order the account
 signs itself, not the account's), the hash on record (a repeat is answered from the record, the
-first answer whole, with no chain read; the other role is `ROLE_CONFLICT`), one read of the chain at the latest block named by its hash
+first answer whole, with no chain read; the other role is `ROLE_CONFLICT`), the operator's list of accounts, for
+whoever signed the order (`ACCOUNT_NOT_LISTED`, with no chain read), one read of the chain at the latest block named by its hash
 (`CHAIN_UNREACHABLE`), for an order under a grant the grant itself, judged whole from that read as the contract
 judges it (the signer is the agent of the grant the nonce names, else `BAD_SIGNATURE`; the stake is within the
 grant's cap, else `AGENT_STAKE_ABOVE_CAP`; the line is on the grant's list or the list is empty, else

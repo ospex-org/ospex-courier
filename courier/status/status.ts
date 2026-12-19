@@ -5,6 +5,7 @@ import type { AnswerMark } from '../chain/rpc';
 import type { Lane } from '../check/lane';
 import type { BettingSet } from '../chain/set';
 import type { ChainReader } from '../chain/snapshot';
+import { ANY_ACCOUNT, type DoorAccounts } from '../config';
 import { BOUNDS, CHAIN_LIMITS, TIMEOUTS, type AddressLimiter, type Counters } from '../http/limits';
 import { laneNow } from '../records/lanes';
 import type { Store } from '../records/store';
@@ -40,7 +41,7 @@ export interface StatusDeps {
   limiter: AddressLimiter;
   /** The stop route's own count of each address's minute. */
   stopLimiter: AddressLimiter;
-  settings: { lowPol: number };
+  settings: { lowPol: number; doorAccounts: DoorAccounts };
   /** The published list of reporters, read at start. */
   published: readonly Address[];
   /** What this build does not yet do, named so a reader does not take its absence for a quiet courier. */
@@ -151,7 +152,10 @@ export async function status(deps: StatusDeps): Promise<Record<string, unknown>>
     /** How long the server waits for a request to arrive whole, in milliseconds. */
     timeouts: TIMEOUTS,
     published: { reporters: deps.published },
-    settings: { lowPol: deps.settings.lowPol },
+    settings: {
+      lowPol: deps.settings.lowPol,
+      doorAccounts: deps.settings.doorAccounts === ANY_ACCOUNT ? { takes: ANY_ACCOUNT } : { takes: 'listed', count: deps.settings.doorAccounts.size },
+    },
     refusedBeforeAdmission: { since: deps.counters.since.toISOString(), byCode: deps.counters.snapshot() },
     /** The addresses holding a request in the last minute, this process: a count, never an address. */
     addressMinute: { addresses: deps.limiter.addresses(), perMinute: BOUNDS.requestsPerAddressPerMinute },

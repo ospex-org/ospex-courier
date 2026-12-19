@@ -120,9 +120,9 @@ The record carries `orderHash`, `role`, `state`, `recordNumber`, `receivedAt`, `
 two checks of its own before it reads a body, https (`403 HTTPS_REQUIRED`) and then check 2, the caller's minute,
 and check 1 comes after them. So a request from an address whose minute is spent is answered `429` whatever its body
 holds, and a request whose body fails check 1 has taken one from its address's minute all the same. Checks 1 to 8,
-the node's gate and the grant's four stand before admission: a request that fails one leaves no row and no line,
-and is counted by its code on the status address. From check 9 on the request is admitted, has taken one from each
-budget, and whatever becomes of it is a line in the records.
+the node's gate, the list of accounts and the grant's four stand before admission: a request that fails one leaves
+no row and no line, and is counted by its code on the status address. From check 9 on the request is admitted, has
+taken one from each budget, and whatever becomes of it is a line in the records.
 
 | | the check | fails as |
 | -- | -- | -- |
@@ -132,6 +132,7 @@ budget, and whatever becomes of it is a line in the records.
 | 3 | The order's own rules, as the contract has them: the price a tick from 101 to 10,100; the stake above zero and in whole lots of 100; the minimum fill not above the stake; the market contract one of the set's three; the line within 1,000,000 ticks, a moneyline's zero, a total's not negative. | `422 PRICE_OUT_OF_RANGE`, `STAKE_NOT_IN_LOTS`, `MIN_FILL_ABOVE_STAKE`, `UNKNOWN_MARKET_CONTRACT`, `INVALID_LINE` |
 | 4 | The signature: in the form the chain takes, and, for an order the account signs itself, the account's. | `422 BAD_SIGNATURE` |
 | 5 | The hash on record already: a repeat is answered with the record, the first answer whole. | `200`; under the other role, `409 ROLE_CONFLICT` |
+| after 5 | The list of accounts, for a quote and a bet alike, whoever signed it: the order's `account` is on the list this courier's operator set, or the operator set `any`. "This courier takes orders only from the accounts on its operator's list, and this order's account is not on it. This post added no order or event." | `403 ACCOUNT_NOT_LISTED` |
 | 6 | One read of the chain at the latest block, named by its hash. | `503 CHAIN_UNREACHABLE` |
 | | For an order under a grant, the grant, judged whole from that read as the contract judges it, in this order: the signer is the agent of the grant the nonce names; the stake is within the grant's cap; the line is on the grant's list, or the list is empty; the grant is the account's current one and does not end at or before the chain's time plus one. | `422 BAD_SIGNATURE`, `AGENT_STAKE_ABOVE_CAP`, `LINE_NOT_IN_GRANT`, `GRANT_GONE` |
 | 7 | The account has registered the relay with the matching contract. | `422 NOT_REGISTERED` |
@@ -148,6 +149,12 @@ budget, and whatever becomes of it is a line in the records.
 
 So an order that names a grant it has no right to, a stranger's or a former agent's, takes nothing from the
 account's budget and leaves no line. A database that cannot be read is `503 DATABASE_UNREADABLE`.
+
+**The list of accounts** is the operator's setting `DOOR_ACCOUNTS`, read once at start, and the door alone reads it.
+An order already taken in stands whatever the list says later: it is served, filled and checked as any other. The
+stop route and every read are open to every account. The list is no secret: a post says whether its account is on
+it. `settings.doorAccounts` on the status address gives how many accounts it holds, as their addresses would add
+nothing there.
 
 **The same order posted again** is answered at check 5 from its record, whatever has become of it since: a stopped
 order's record says `ended: "stopped"`, and a judged bet's carries its verdict or its Cross. It writes nothing.
@@ -662,6 +669,7 @@ All public, and each bounded: no read returns a list without a limit.
   that slot is taken; a call whose answer depends on the block's time, at two hashes of two times; the finalized
   tag; and the latest block's base fee and the tip the node suggests, which a Cross's fees are set from. While the
   node fails one the check needs, the door takes no order.
+  `settings.doorAccounts`: whose new orders the door takes, `{ "takes": "any" }`, or `{ "takes": "listed", "count": N }` with how many accounts the operator's list holds.
   `node.answers`: `capBytes`, the most bytes the courier reads of one answer from its node; `largestBytes` and `largestMethod`, the largest answer it has read since this process started, counted after decompression, and its method (`0` and `null` before the first); `oversized`, the count of answers refused as over the cap since the start.
   `node.recheck`: `state` (`not needed`, `waiting`, `checking`, `passed` or `stopped`); `rechecks`, the count made since this process started; `nextAt`, when the next is due, or null; `openedAt`, when a passing recheck opened the gate, or null; and `last`, the last recheck's whole result, or null before the first.
 - `GET /v1/runs?after=&limit=`: the runs of the process, 100 to a page.
@@ -688,7 +696,8 @@ was marked.
 
 **Which requests read the chain.** A post of an order not yet on record: one header and one read; a quote's post
 makes one read more where the account has sixteen quotes standing on the side, and a bet's never does. A post of an
-order on record: none. A stop signed by the account's key whose every hash the account has stopped already, or that
+order on record: none. A post the list of accounts refuses: none.
+A stop signed by the account's key whose every hash the account has stopped already, or that
 carries no original and names only orders the courier carries for the account and hashes the account has stopped
 already: none. Any other stop whose signature recovers a signer, an agent's included, even an agent's whose every
 hash is stopped: one header and one read. A game's list of markets: two headers. A market's page: two headers, one
@@ -734,6 +743,7 @@ stops at: none is claimed.
 | `AGENT_NOT_LIVE` | 422 | the stop, whole | The signer was the agent of a grant that is not live at the block read: the grant's number and end, the account's current grant, the chain's time. |
 | `NOT_REGISTERED` | 422 | the door; the stop, whole | The account has not registered the relay; on the stop route, followed by the recipe. |
 | `ROLE_CONFLICT` | 409 | the door | The order is on record under the other role. |
+| `ACCOUNT_NOT_LISTED` | 403 | the door, any order | This courier takes orders only from the accounts on its operator's list, and the order's account is not on it. |
 | `PRICE_OUT_OF_RANGE`, `STAKE_NOT_IN_LOTS`, `MIN_FILL_ABOVE_STAKE`, `UNKNOWN_MARKET_CONTRACT`, `INVALID_LINE` | 422 | the door; the stop, for one original | The order's own rule it breaks, with its value. |
 | `AGENT_STAKE_ABOVE_CAP`, `LINE_NOT_IN_GRANT`, `GRANT_GONE` | 422 | the door; the stop, for one original | What of the grant the order fails: its cap, its list, or its standing. |
 | `STOPPED` | 422 | the door | A stop for this order is on record; it is carried for no bet. |

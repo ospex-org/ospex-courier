@@ -1,9 +1,10 @@
-// The sentences of a bet's verdict and of the door's three new answers, each
+// The sentences of a bet's verdict and of the door's answers below, each
 // as docs/API.md states it, word for word; `{…}` in the documented sentence is
 // the value filled in here. A sentence says what happened, what was and was not
 // recorded or sent, and what to do next.
 
 export const DOOR = {
+  ACCOUNT_NOT_LISTED: "This courier takes orders only from the accounts on its operator's list, and this order's account is not on it. This post added no order or event.",
   NODE_UNUSABLE: "The courier's node failed its check, so the courier takes no order now. The check runs again by itself. Read node.recheck on /v1/status for its progress; send the order again when node.usable is true. Nothing was recorded.",
   NOT_TAKING_BETS: 'The courier is not taking bets right now. This bet was not recorded. Post the same signed bet again.',
   BETS_CLOSED: (gameId: string, closesAt: string, T: string) => `Bets on game ${gameId} close at ${closesAt}, the start plus its window. The chain's time is ${T}, so no later block can take this order.`,

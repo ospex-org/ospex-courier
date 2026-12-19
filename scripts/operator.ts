@@ -2,7 +2,7 @@ import { isAddress, type Address } from 'viem';
 import { chainId, createJsonRpc, describeNodeFailure } from '../courier/chain/rpc';
 import { readSet, SetRefused } from '../courier/chain/set';
 import { createChainReader } from '../courier/chain/snapshot';
-import { readCourierConfig } from '../courier/config';
+import { ANY_ACCOUNT, readCourierConfig } from '../courier/config';
 import { createStore, databaseAuthority, openPool } from '../courier/records/store';
 import { clearLane, restoreShut } from '../courier/send/operator';
 
@@ -42,8 +42,9 @@ if (command === 'clear' && (lane === undefined || !isAddress(lane) || found === 
   process.exit(1);
 }
 
-// The command listens on nothing: the courier's port setting, where it is not set, is not asked of it.
-const read = readCourierConfig({ PORT: '0', ...process.env });
+// The command listens on nothing and takes no order: the courier's port and its door's accounts, where they are not
+// set, are not asked of it.
+const read = readCourierConfig({ PORT: '0', DOOR_ACCOUNTS: ANY_ACCOUNT, ...process.env });
 if (!read.ok) {
   console.log(`operator: not run: settings: ${read.problems.join('; ')}`);
   process.exit(1);

@@ -233,6 +233,10 @@ async function refusedToStart(env: Record<string, string>): Promise<string> {
   }
 }
 
+test("start-up refuses without the door's accounts, in one line that names the setting", async () => {
+  assert.equal(await refusedToStart({ DOOR_ACCOUNTS: '' }), 'courier did not start: settings: DOOR_ACCOUNTS is not set');
+});
+
 test('start-up refuses an entry that is not a betting entry, and one not on the signpost', async () => {
   assert.match(await refusedToStart({ BETTING_ENTRY_ID: '0' }), /^courier did not start: the set: entry 0 is not a betting entry \(its kind is games\)$/);
   assert.match(await refusedToStart({ BETTING_ENTRY_ID: '7' }), /^courier did not start: the set: BETTING_ENTRY_ID 7 is not on the signpost, which holds 2 entries \(0 to 1\)$/);

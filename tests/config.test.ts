@@ -10,6 +10,7 @@ const GOOD = {
   SIGNPOST_ADDRESS: '0x9A676e781A523b5d0C0e43731313A708CB607508',
   BETTING_ENTRY_ID: '1',
   COURIER_ADDRESS: '0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65',
+  DOOR_ACCOUNTS: 'any',
   PORT: '3000',
 };
 
@@ -30,7 +31,7 @@ test('an empty environment names every missing setting, once each, at once', () 
   const read = readCourierConfig({});
   assert.ok(!read.ok);
   const named = read.problems.map((p) => p.split(' ')[0]).sort();
-  assert.deepEqual(named, ['BETTING_ENTRY_ID', 'COURIER_ADDRESS', 'DATABASE_URL', 'POLYGON_RPC_URL', 'PORT', 'SIGNPOST_ADDRESS']);
+  assert.deepEqual(named, ['BETTING_ENTRY_ID', 'COURIER_ADDRESS', 'DATABASE_URL', 'DOOR_ACCOUNTS', 'POLYGON_RPC_URL', 'PORT', 'SIGNPOST_ADDRESS']);
 });
 
 test('a wrong value is named by its setting, and the value itself is never echoed', () => {
@@ -67,6 +68,51 @@ test('the low-wallet mark and the authority file are read when set', () => {
   assert.equal(read.config.databaseCaFile, '/tmp/authority.pem');
   assert.ok(!readCourierConfig({ ...GOOD, COURIER_LOW_POL: '-1' }).ok);
   assert.ok(readCourierConfig({ ...GOOD, COURIER_LOW_POL: '0' }).ok);
+});
+
+/** The n-th of a run of made-up addresses: the number itself, written as an address. */
+const madeUp = (n: number) => `0x${n.toString(16).padStart(40, '0')}`;
+
+test('the accounts the door takes orders from: the word any, or a list of 1 to 64 addresses, kept in lower case whatever case each is written in; spaces around an entry are not part of it', () => {
+  const accounts = (value: string) => {
+    const read = readCourierConfig({ ...GOOD, DOOR_ACCOUNTS: value });
+    assert.ok(read.ok, read.ok ? '' : read.problems.join('; '));
+    return read.config.doorAccounts;
+  };
+  const [a, b] = [GOOD.COURIER_ADDRESS, GOOD.SIGNPOST_ADDRESS];
+  const both = new Set([a.toLowerCase(), b.toLowerCase()]);
+  assert.equal(accounts('any'), 'any');
+  assert.deepEqual(accounts(a), new Set([a.toLowerCase()]));
+  assert.deepEqual(accounts(`${a},${b}`), both);
+  assert.deepEqual(accounts(` ${a.toLowerCase()} ,  ${b} `), both);
+  const most = Array.from({ length: 64 }, (_, i) => madeUp(i + 1));
+  assert.deepEqual(accounts(most.join(',')), new Set(most));
+});
+
+test('a wrong list of accounts refuses the start, named by its setting in one fixed sentence that echoes no entry', () => {
+  const [a, b] = [GOOD.COURIER_ADDRESS, GOOD.SIGNPOST_ADDRESS];
+  const notAList = 'DOOR_ACCOUNTS must be any, or a list of addresses separated by commas';
+  const anyBeside = 'DOOR_ACCOUNTS holds any beside another entry: it must be any alone, or a list of addresses';
+  const twice = 'DOOR_ACCOUNTS lists an address twice';
+  const refused: Array<[string, string, string]> = [
+    ['a blank', ' ', 'DOOR_ACCOUNTS is not set'],
+    ['another word', 'everyone', notAList],
+    ['any in capitals', 'ANY', notAList],
+    ['a short address', '0x1234', notAList],
+    ['a wrong checksum', a.replace('0x15d', '0x15D'), notAList],
+    ['a comma at the end', `${a},`, notAList],
+    ['an empty entry', `${a},,${b}`, notAList],
+    ['any before an address', `any,${a}`, anyBeside],
+    ['any after an address', `${a}, any`, anyBeside],
+    ['an address twice', `${a},${b},${a}`, twice],
+    ['an address twice, in two cases', `${a},${a.toLowerCase()}`, twice],
+    ['65 addresses', Array.from({ length: 65 }, (_, i) => madeUp(i + 1)).join(','), 'DOOR_ACCOUNTS lists more than 64 addresses'],
+  ];
+  for (const [what, value, problem] of refused) {
+    const read = readCourierConfig({ ...GOOD, DOOR_ACCOUNTS: value });
+    assert.ok(!read.ok, what);
+    assert.deepEqual(read.problems, [problem], what);
+  }
 });
 
 test('the port is a whole number up to 65535, 0 for any free port', () => {
