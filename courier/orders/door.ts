@@ -7,6 +7,7 @@ import { crossOf, restoreHold, verdictLine } from '../records/lanes';
 import { crossRow, legsForRecord, reconciledOf, type CrossRow } from '../records/crosses';
 import { crossFields, crossMessage, SENTENCE, wireState, type LegForRecord } from './wire';
 import type { BettingSet } from '../chain/set';
+import { ANY_ACCOUNT, type DoorAccounts } from '../config';
 import { ChainUnreachable, type ChainReader } from '../chain/snapshot';
 import { BOUNDS, type Counters } from '../http/limits';
 import type { HttpAnswer } from '../http/routes';
@@ -41,6 +42,8 @@ export interface DoorDeps {
   counters: Counters;
   /** The published list of reporters, read at start. */
   published: readonly Address[];
+  /** The accounts whose new orders are taken. Asked between checks 5 and 6: a repeat is answered from its record whatever it says, and a refusal reads no chain. */
+  doorAccounts: DoorAccounts;
   coinDecimals: number;
   log(line: string): void;
 }
@@ -289,6 +292,8 @@ export async function postOrder(deps: DoorDeps, raw: unknown): Promise<HttpAnswe
     if (known.role === role) return { status: 200, body: orderRecord(known, await betOutcome(deps.store, known, { decimals: deps.coinDecimals, relay: deps.set.relay })) };
     return counted(refusal(409, 'ROLE_CONFLICT', `This order is on record as ${known.role === 'rest' ? 'a quote' : 'a bet'}; an order hash has one role at this courier, the first one posted.`));
   }
+
+  if (deps.doorAccounts !== ANY_ACCOUNT && !deps.doorAccounts.has(order.account.toLowerCase())) return counted(refusal(403, 'ACCOUNT_NOT_LISTED', DOOR.ACCOUNT_NOT_LISTED));
 
   // 6. One read of the chain at the latest block, named by its hash.
   let read;

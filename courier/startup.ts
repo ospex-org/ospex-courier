@@ -224,7 +224,7 @@ export async function startService(env: Record<string, string | undefined>, opti
   const limiter = createAddressLimiter(BOUNDS.requestsPerAddressPerMinute);
   // The stop route's own count: a second limiter, so a stop is held up by no other request from its address, and holds none up.
   const stopLimiter = createAddressLimiter(BOUNDS.stopsPerAddressPerMinute);
-  const handler = createRequestHandler({ store, chain, set, node: gate.verdict, recheck: gate.recheck, answers: mark.read, lane, run, counters, limiter, stopLimiter, settings: { lowPol: config.lowPol }, published, notYetBuilt: NOT_YET_BUILT, log });
+  const handler = createRequestHandler({ store, chain, set, node: gate.verdict, recheck: gate.recheck, answers: mark.read, lane, run, counters, limiter, stopLimiter, settings: { lowPol: config.lowPol, doorAccounts: config.doorAccounts }, published, notYetBuilt: NOT_YET_BUILT, log });
   // The server's own timeout on a request arriving: a stated number (http/limits.ts), not Node's five minutes; and
   // how often it looks, so the close comes within a second of the number and not within Node's thirty.
   const server: Server = createServer({ requestTimeout: TIMEOUTS.requestMs, connectionsCheckingInterval: TIMEOUTS.checkEveryMs }, handler);

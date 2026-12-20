@@ -42,7 +42,7 @@ export interface Stack {
    * service starts.
    */
   restartCourier(options?: { hooked?: boolean; holds?: string }): Promise<CourierProcess & { hooks?: HookControl }>;
-  env: { DATABASE_URL: string; POLYGON_RPC_URL: string; SIGNPOST_ADDRESS: string; BETTING_ENTRY_ID: string; PUBLISHED_REPORTERS_FILE: string; COURIER_ADDRESS: string; COURIER_KEYSTORE_JSON: string; COURIER_KEYSTORE_PASSWORD: string };
+  env: { DATABASE_URL: string; POLYGON_RPC_URL: string; SIGNPOST_ADDRESS: string; BETTING_ENTRY_ID: string; PUBLISHED_REPORTERS_FILE: string; COURIER_ADDRESS: string; COURIER_KEYSTORE_JSON: string; COURIER_KEYSTORE_PASSWORD: string; DOOR_ACCOUNTS: string };
   /** A published list naming the rig's reporters: what the courier under test is given. */
   publishedListFile: string;
   close(): Promise<void>;
@@ -133,6 +133,7 @@ export async function startStack(prefix: string, options: StackOptions = {}): Pr
     COURIER_ADDRESS: rig.accounts.sender.address,
     COURIER_KEYSTORE_JSON: keystore.json,
     COURIER_KEYSTORE_PASSWORD: keystore.password,
+    DOOR_ACCOUNTS: 'any',
   };
   let courier: CourierProcess & { hooks?: HookControl };
   try {

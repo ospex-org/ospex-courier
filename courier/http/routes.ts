@@ -183,7 +183,7 @@ export const ORDER_ACCEPTANCE_UNCERTAIN =
  */
 export async function postOrders(deps: RouteDeps, body: unknown): Promise<HttpAnswer> {
   try {
-    return await postOrder({ store: deps.store, chain: deps.chain, set: deps.set, node: deps.node, lane: deps.lane, run: deps.run, counters: deps.counters, published: deps.published, coinDecimals: deps.set.coinDecimals, log: deps.log }, body);
+    return await postOrder({ store: deps.store, chain: deps.chain, set: deps.set, node: deps.node, lane: deps.lane, run: deps.run, counters: deps.counters, published: deps.published, doorAccounts: deps.settings.doorAccounts, coinDecimals: deps.set.coinDecimals, log: deps.log }, body);
   } catch (err) {
     if (isDatabaseFailure(err)) return databaseUnreadable(deps, 'POST /v1/orders', err, ORDER_ACCEPTANCE_UNCERTAIN);
     throw err;

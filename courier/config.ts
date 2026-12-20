@@ -5,12 +5,22 @@ import { getAddress, isAddress, type Address, type Hex } from 'viem';
 // is wrong with it.
 //
 // The list: the database, the node, where the set is, the key's address, the
-// low-wallet mark and the port. COURIER_ADDRESS is the address of the key the
+// low-wallet mark, the door's accounts and the port.
+// COURIER_ADDRESS is the address of the key the
 // courier sends from: an address, not a secret. The bet's check is made from
 // it, its lane is named by it, and the relay's sender is held to it at every
 // check, so it is required, and never taken from the chain. The key itself
 // (COURIER_KEYSTORE_JSON, COURIER_KEYSTORE_PASSWORD) is read at the start, in
 // courier/startup.ts, and kept only inside the signer.
+
+/** What DOOR_ACCOUNTS says where the door takes orders from every account. */
+export const ANY_ACCOUNT = 'any';
+
+/** The most addresses DOOR_ACCOUNTS may list. */
+export const MAX_DOOR_ACCOUNTS = 64;
+
+/** The accounts the door takes new orders from: any, or those on the operator's list, each address in lower case. */
+export type DoorAccounts = typeof ANY_ACCOUNT | ReadonlySet<string>;
 
 export interface CourierConfig {
   /** The courier's own Postgres. */
@@ -24,6 +34,8 @@ export interface CourierConfig {
   courierAddress: Address;
   /** Under this many POL the key's wallet is reported low. 3 unless set. */
   lowPol: number;
+  /** The accounts the door takes new orders from. The door's rule and nothing else's: no bet's check or send reads it. */
+  doorAccounts: DoorAccounts;
   port: number;
   /**
    * The file holding the certificate authority the database is verified
@@ -73,6 +85,19 @@ function isPostgresUrl(text: string): boolean {
 
 export const DEFAULT_LOW_POL = 3;
 
+/** DOOR_ACCOUNTS as the door reads it, or what is wrong with it, which never echoes an entry. */
+function readDoorAccounts(text: string): { accounts: DoorAccounts } | { problem: string } {
+  if (text === '') return { problem: 'DOOR_ACCOUNTS is not set' };
+  if (text === ANY_ACCOUNT) return { accounts: ANY_ACCOUNT };
+  const entries = text.split(',').map((entry) => entry.trim());
+  if (entries.includes(ANY_ACCOUNT)) return { problem: `DOOR_ACCOUNTS holds ${ANY_ACCOUNT} beside another entry: it must be ${ANY_ACCOUNT} alone, or a list of addresses` };
+  if (!entries.every((entry) => isAddress(entry))) return { problem: `DOOR_ACCOUNTS must be ${ANY_ACCOUNT}, or a list of addresses separated by commas` };
+  const listed = new Set(entries.map((entry) => entry.toLowerCase()));
+  if (listed.size < entries.length) return { problem: 'DOOR_ACCOUNTS lists an address twice' };
+  if (listed.size > MAX_DOOR_ACCOUNTS) return { problem: `DOOR_ACCOUNTS lists more than ${MAX_DOOR_ACCOUNTS} addresses` };
+  return { accounts: listed };
+}
+
 /** Validates the courier's settings and names what is wrong. Never echoes a value. */
 export function readCourierConfig(env: Record<string, string | undefined>): ConfigResult {
   const problems: string[] = [];
@@ -105,6 +130,9 @@ export function readCourierConfig(env: Record<string, string | undefined>): Conf
     else lowPol = Number(lowPolText);
   }
 
+  const doorAccounts = readDoorAccounts(get('DOOR_ACCOUNTS'));
+  if ('problem' in doorAccounts) problems.push(doorAccounts.problem);
+
   // 0 is a port too: any free one, which is how the tests start the process beside one another.
   const portText = get('PORT');
   const port = Number(portText);
@@ -116,7 +144,7 @@ export function readCourierConfig(env: Record<string, string | undefined>): Conf
   const traceCheckTransaction = get('TRACE_CHECK_TRANSACTION');
   if (traceCheckTransaction !== '' && !/^0x[0-9a-fA-F]{64}$/.test(traceCheckTransaction)) problems.push('TRACE_CHECK_TRANSACTION must be a transaction hash: 0x and 64 hex characters');
 
-  if (problems.length > 0) return { ok: false, problems };
+  if (problems.length > 0 || 'problem' in doorAccounts) return { ok: false, problems };
   return {
     ok: true,
     config: {
@@ -126,6 +154,7 @@ export function readCourierConfig(env: Record<string, string | undefined>): Conf
       bettingEntryId: BigInt(entryText),
       courierAddress: getAddress(courierAddress),
       lowPol,
+      doorAccounts: doorAccounts.accounts,
       port,
       ...(databaseCaFile === '' ? {} : { databaseCaFile }),
       ...(publishedReportersFile === '' ? {} : { publishedReportersFile }),

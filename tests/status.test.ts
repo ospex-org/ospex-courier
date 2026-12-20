@@ -90,6 +90,20 @@ test("the status's node carries its recheck: after a start check that passed, no
   );
 });
 
+test("the status says whose new orders the door takes: any account, or how many are on the operator's list, and no address of them", async () => {
+  const settingsOf = async (url: string) => (await get(url, '/v1/status')).body.settings;
+  assert.deepEqual(await settingsOf(stack.courier.url), { lowPol: 3, doorAccounts: { takes: 'any' } });
+  const listed = [70, 71].map((index) => stack.rig.account(index).address);
+  const second = await startCourier({ ...stack.env, DOOR_ACCOUNTS: listed.join(',') });
+  try {
+    assert.deepEqual(await settingsOf(second.url), { lowPol: 3, doorAccounts: { takes: 'listed', count: 2 } });
+    const body = JSON.stringify((await get(second.url, '/v1/status')).body).toLowerCase();
+    for (const address of listed) assert.ok(!body.includes(address.toLowerCase()), 'an address of the list is on the status');
+  } finally {
+    await second.stop();
+  }
+});
+
 // ──────────────── the condition across processes: the next read the records process that succeeds clears it, whichever process makes it ────────────────
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
